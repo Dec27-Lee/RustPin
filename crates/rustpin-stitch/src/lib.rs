@@ -157,8 +157,7 @@ impl ScrollStitcher {
         let x_start = (w / 20).min(12);
         let x_end = if w > 80 { w - 22 } else { w };
 
-        // 1. 检测画面是否几乎静止
-        if frame_mean_diff(&self.last_frame, curr_bgra, w, h, x_start, x_end) < 1.5 {
+        if self.last_frame == curr_bgra {
             return StitchUpdate::Unchanged;
         }
 
@@ -183,25 +182,7 @@ impl ScrollStitcher {
         }
         let active_h = active_bottom - active_top;
 
-        // 3. 计算零偏移误差并与候选滚动偏移比对，避免页面静止/触底或光标闪烁时误判继续扩大
-        let zero_shift_score = overlap_score(
-            &self.last_frame,
-            curr_bgra,
-            w,
-            active_top,
-            0,
-            active_h,
-            x_start,
-            x_end,
-            2,
-            24,
-        );
-        if zero_shift_score < 1.5 {
-            return StitchUpdate::Unchanged;
-        }
-
-        let min_dy = 4usize;
-        let max_dy = (active_h * 85 / 100).max(min_dy);
+        let max_dy = (active_h * 85 / 100).min(active_h - 12);
         let Some(dy) = find_best_vertical_offset(
             &self.last_frame,
             curr_bgra,
@@ -210,55 +191,31 @@ impl ScrollStitcher {
             active_bottom,
             x_start,
             x_end,
-            min_dy,
             max_dy,
-            zero_shift_score,
         ) else {
             return StitchUpdate::Unchanged;
         };
 
-        // 4. 若之前未剥离固定尾栏，而本帧检测到固定尾栏，则从 body 末尾剥离出来单独维护
+        // 在重叠区内切换到新帧，避开上一帧视口边缘可能被截断的字形。
+        // 按上一帧的实际尾栏长度定位接缝，即使两帧对白边或固定尾栏的估计不同也不会跳行。
         let row_bytes = w * 4;
-        if self.footer_height == 0 && static_bottom > 0 && self.body_height as usize > static_bottom
-        {
-            let keep_rows = self.body_height as usize - static_bottom;
-            self.footer = self.body[keep_rows * row_bytes..].to_vec();
-            self.body.truncate(keep_rows * row_bytes);
-            self.body_height = keep_rows as u32;
-            self.footer_height = static_bottom as u32;
+        let prev_body_end = h - self.footer_height as usize;
+        let overlap_end = active_bottom.min(prev_body_end).saturating_sub(dy);
+        if overlap_end <= active_top {
+            return StitchUpdate::NoOverlap;
         }
+        let seam = overlap_end - ((overlap_end - active_top) / 2).min(12);
+        let prev_frame_start = (self.body_height + self.footer_height) as usize - h;
+        let keep_rows = prev_frame_start + seam + dy;
 
-        // 5. 将新露出的条带追加到 body，并在接缝处做 4px 羽化融合
-        let new_start_row = active_bottom - dy;
-        let seam_blend_rows = 4usize
-            .min(new_start_row.saturating_sub(active_top))
-            .min(self.body_height as usize);
-        if seam_blend_rows > 0 {
-            let body_seam_start = (self.body_height as usize - seam_blend_rows) * row_bytes;
-            let frame_seam_start = (new_start_row - seam_blend_rows) * row_bytes;
-            for r in 0..seam_blend_rows {
-                let alpha = (r + 1) as f32 / (seam_blend_rows + 1) as f32;
-                let inv = 1.0 - alpha;
-                let b_off = body_seam_start + r * row_bytes;
-                let f_off = frame_seam_start + r * row_bytes;
-                for i in 0..row_bytes {
-                    let v = self.body[b_off + i] as f32 * inv + curr_bgra[f_off + i] as f32 * alpha;
-                    self.body[b_off + i] = v.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-
-        let append_slice = &curr_bgra[new_start_row * row_bytes..active_bottom * row_bytes];
-        self.body.extend_from_slice(append_slice);
-        self.body_height += dy as u32;
-
-        // 更新固定尾栏为最新帧的尾栏
-        if self.footer_height > 0 {
-            let fh = (self.footer_height as usize).min(h);
-            self.footer.clear();
-            self.footer
-                .extend_from_slice(&curr_bgra[(h - fh) * row_bytes..h * row_bytes]);
-        }
+        self.body.truncate(keep_rows * row_bytes);
+        self.body
+            .extend_from_slice(&curr_bgra[seam * row_bytes..active_bottom * row_bytes]);
+        self.body_height = (keep_rows + active_bottom - seam) as u32;
+        self.footer_height = static_bottom as u32;
+        self.footer.clear();
+        self.footer
+            .extend_from_slice(&curr_bgra[active_bottom * row_bytes..]);
 
         self.last_frame.copy_from_slice(curr_bgra);
         self.stitched_frames += 1;
@@ -471,23 +428,9 @@ fn row_mean_diff(
     }
 }
 
-fn frame_mean_diff(a: &[u8], b: &[u8], w: usize, h: usize, x0: usize, x1: usize) -> f32 {
-    let mut sum = 0.0f32;
-    let mut rows = 0u32;
-    for y in (0..h).step_by(4) {
-        sum += row_mean_diff(a, b, w, y, y, x0, x1, 4);
-        rows += 1;
-    }
-    if rows == 0 {
-        0.0
-    } else {
-        sum / rows as f32
-    }
-}
-
 fn detect_static_top(a: &[u8], b: &[u8], w: usize, max_rows: usize, x0: usize, x1: usize) -> usize {
     let mut top = 0;
-    while top < max_rows && row_mean_diff(a, b, w, top, top, x0, x1, 2) < 1.2 {
+    while top < max_rows && row_mean_diff(a, b, w, top, top, x0, x1, 2) < 0.25 {
         top += 1;
     }
     top
@@ -505,7 +448,7 @@ fn detect_static_bottom(
     let mut bottom = 0;
     while bottom < max_rows {
         let y = h - 1 - bottom;
-        if row_mean_diff(a, b, w, y, y, x0, x1, 2) < 1.2 {
+        if row_mean_diff(a, b, w, y, y, x0, x1, 2) < 0.25 {
             bottom += 1;
         } else {
             break;
@@ -523,53 +466,51 @@ fn find_best_vertical_offset(
     active_bottom: usize,
     x0: usize,
     x1: usize,
-    min_dy: usize,
     max_dy: usize,
-    zero_shift_score: f32,
 ) -> Option<usize> {
     let active_h = active_bottom - active_top;
-    // 粗搜索：步长 2 行，采样 16 条重叠行
-    let mut best_dy = None;
+    let score = |dy, x_step, rows| {
+        overlap_score(
+            prev,
+            curr,
+            w,
+            active_top,
+            dy,
+            active_h - dy,
+            x0,
+            x1,
+            x_step,
+            rows,
+        )
+    };
+    let search_step = (x1 - x0).div_ceil(240).max(3);
+    let zero_shift_score = score(0, search_step, 48);
+    if zero_shift_score < 0.12 {
+        return None;
+    }
+
+    // 逐像素搜索，避免略过文字页中尖锐的奇数像素匹配峰。
+    let mut best_dy = 0;
     let mut best_score = f32::MAX;
-
-    for dy in (min_dy..=max_dy).step_by(2) {
-        let overlap = active_h.saturating_sub(dy);
-        if overlap < 12 {
-            continue;
-        }
-        let score = overlap_score(prev, curr, w, active_top, dy, overlap, x0, x1, 4, 16);
-        if score < best_score {
-            best_score = score;
-            best_dy = Some(dy);
-        }
-    }
-
-    let coarse_dy = best_dy?;
-
-    // 精搜索：在 coarse_dy ± 3 范围内逐行校验
-    let lo = coarse_dy.saturating_sub(3).max(min_dy);
-    let hi = (coarse_dy + 3).min(max_dy);
-    let mut refined_dy = coarse_dy;
-    let mut refined_score = f32::MAX;
-
-    for dy in lo..=hi {
-        let overlap = active_h.saturating_sub(dy);
-        if overlap < 12 {
-            continue;
-        }
-        let score = overlap_score(prev, curr, w, active_top, dy, overlap, x0, x1, 2, 24);
-        if score < refined_score {
-            refined_score = score;
-            refined_dy = dy;
+    let mut runner_up = f32::MAX;
+    for dy in 1..=max_dy {
+        let error = score(dy, search_step, 48);
+        if error < best_score {
+            runner_up = best_score;
+            best_score = error;
+            best_dy = dy;
+        } else {
+            runner_up = runner_up.min(error);
         }
     }
 
-    // 必须同时满足绝对误差够小，且显著优于零偏移（dy = 0），防止触底/纯色/闪烁光标误扩
-    if refined_score < 12.0 && refined_score * 1.4 + 1.2 < zero_shift_score {
-        Some(refined_dy)
-    } else {
-        None
+    // 重复行和空白页常有多个近似解，只接受有明确优势的对齐。
+    if runner_up - best_score < (best_score * 0.15).max(0.04) {
+        return None;
     }
+    let verified_score = score(best_dy, 2, active_h);
+    let verified_zero = score(0, 2, active_h);
+    (verified_score < 8.0 && verified_score * 1.45 + 0.08 < verified_zero).then_some(best_dy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -670,6 +611,48 @@ mod tests {
         let out = stitcher.snapshot();
         assert_eq!(out.width(), w);
         assert_eq!(out.height(), 185);
+        assert_eq!(out.bgra, crop_window(&page, w, 0, 185).bgra);
+    }
+
+    #[test]
+    fn keeps_text_sharp_at_odd_pixel_seams() {
+        let w = 144;
+        let win_h = 110;
+        let mut page = vec![255; (w * 230 * 4) as usize];
+        for line in 0..15 {
+            for glyph in 0..13 {
+                let gx = 10 + glyph * 7;
+                let gy = 5 + line * 14;
+                for y in 0..8 {
+                    for x in 0..5 {
+                        if (x + y * (line + 3) + glyph * glyph) % (3 + line % 5) <= 1 {
+                            let pixel = ((gy + y) * w + gx + x) as usize * 4;
+                            page[pixel..pixel + 3].fill(24);
+                        }
+                    }
+                }
+            }
+        }
+
+        let frame_with_clipped_text = |offset| {
+            let mut frame = crop_window(&page, w, offset, win_h);
+            for y in win_h - 5..win_h {
+                let row = y as usize * w as usize * 4;
+                frame.bgra[row..row + w as usize * 4].fill(255);
+            }
+            frame
+        };
+        let mut stitcher = ScrollStitcher::new(&frame_with_clipped_text(0));
+        for (frame, shift) in [
+            (frame_with_clipped_text(29), 29),
+            (crop_window(&page, w, 60, win_h), 31),
+        ] {
+            assert!(matches!(
+                stitcher.add_frame(&frame),
+                StitchUpdate::Appended { added_rows, .. } if added_rows == shift
+            ));
+        }
+        assert_eq!(stitcher.snapshot().bgra, crop_window(&page, w, 0, 170).bgra);
     }
 
     #[test]
@@ -794,6 +777,10 @@ mod tests {
         let out = stitcher.snapshot();
         assert_eq!(out.width(), 198);
         assert_eq!(out.height(), h);
+        assert_eq!(
+            out.bgra,
+            crop_horizontal_window(&page, page_w, h, 0, 198).bgra
+        );
         assert_eq!(stitcher.total_width(), 198);
         assert_eq!(stitcher.total_height(), h);
 

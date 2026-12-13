@@ -300,7 +300,11 @@ pub(super) fn draw_toolbar(
     }
 
     let mut hovered_btn = None;
-    for btn in layout.buttons {
+    for btn in layout
+        .buttons
+        .into_iter()
+        .filter(|btn| !btn.rect.is_empty())
+    {
         let local = PhysicalRect::new(
             btn.rect.x - mb.x,
             btn.rect.y - mb.y,

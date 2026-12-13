@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_USER, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -80,6 +80,33 @@ impl TrayIcon {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
+    }
+
+    pub fn show_notification(&self, title: &str, message: &str) -> bool {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: self.id,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_USER | NIIF_NOSOUND,
+            hBalloonIcon: self.icon,
+            ..Default::default()
+        };
+        let title_limit = nid.szInfoTitle.len() - 1;
+        let message_limit = nid.szInfo.len() - 1;
+        for (dst, src) in nid.szInfoTitle[..title_limit]
+            .iter_mut()
+            .zip(title.encode_utf16())
+        {
+            *dst = src;
+        }
+        for (dst, src) in nid.szInfo[..message_limit]
+            .iter_mut()
+            .zip(message.encode_utf16())
+        {
+            *dst = src;
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
     }
 
     pub fn show_context_menu(

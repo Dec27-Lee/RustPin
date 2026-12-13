@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rustpin_capture::capture_desktop;
-use rustpin_core::{CapturedFrame, PhysicalRect};
+use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
     enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, save_png_with_dialog,
     write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration, PlatformError,
@@ -52,7 +52,7 @@ const IDLE_MAINTENANCE_MS: u32 = 60_000;
 
 use crate::config::AppConfig;
 use crate::history::HistoryStore;
-use crate::overlay::{ActiveOverlay, OverlayOptions, WM_CAPTURE_DONE};
+use crate::overlay::{ActiveOverlay, OverlayOptions, PinViewport, WM_CAPTURE_DONE};
 use crate::session::CaptureOutcome;
 use crate::settings_ui::ActiveHotkeys;
 
@@ -218,6 +218,7 @@ impl AppController {
                 last_selection: self.config.last_selection,
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
+                pin_viewport: None,
             },
         ) {
             Ok(overlay) => {
@@ -237,19 +238,40 @@ impl AppController {
         if self.overlay.is_some() {
             return;
         }
-        let monitors = match enumerate_monitors() {
+        let mut monitors = match enumerate_monitors() {
             Ok(m) if !m.is_empty() => m,
             _ => return,
         };
-        let mut snapshot = match capture_desktop(&monitors) {
-            Ok(frame) => frame,
-            Err(err) => {
-                error!("desktop capture failed for pin annotate: {err}");
-                return;
-            }
-        };
 
-        let placed = place_frame_onto_snapshot(&mut snapshot, &pin_frame);
+        let origin = PhysicalPoint::new(pin_frame.bounds.x, pin_frame.bounds.y);
+        let monitor_index = monitors
+            .iter()
+            .position(|monitor| monitor.bounds.contains(origin))
+            .or_else(|| monitors.iter().position(|monitor| monitor.is_primary))
+            .unwrap_or(0);
+        let bounds = monitors[monitor_index].bounds;
+        let (snapshot, initial_selection, pin_viewport) = if pin_hwnd.0.is_null()
+            || pin_frame.width() > bounds.width
+            || pin_frame.height() > bounds.height
+        {
+            monitors = vec![monitors.swap_remove(monitor_index)];
+            let viewport = PinViewport::new(pin_frame, &monitors[0]);
+            let snapshot = CapturedFrame {
+                bounds,
+                bgra: [38, 32, 30, 255].repeat(bounds.width as usize * bounds.height as usize),
+            };
+            (snapshot, None, Some(viewport))
+        } else {
+            let mut snapshot = match capture_desktop(&monitors) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    error!("desktop capture failed for pin annotate: {err}");
+                    return;
+                }
+            };
+            let placed = place_frame_onto_snapshot(&mut snapshot, &pin_frame);
+            (snapshot, Some(placed), None)
+        };
         match ActiveOverlay::start(
             self.hwnd,
             monitors,
@@ -259,8 +281,9 @@ impl AppController {
                 show_shortcut_guide: false,
                 default_window_snap: true,
                 last_selection: self.config.last_selection,
-                initial_selection: Some(placed),
+                initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
+                pin_viewport,
             },
         ) {
             Ok(overlay) => {
@@ -287,15 +310,14 @@ impl AppController {
             }
         }
         if let Some(outcome) = outcome {
-            self.handle_capture_outcome(&snapshot, outcome, editing_pin);
+            self.handle_capture_outcome(snapshot, outcome, editing_pin);
         }
-        drop(snapshot);
         memory::reclaim_with_overlay_state(false);
     }
 
     fn handle_capture_outcome(
         &mut self,
-        snapshot: &CapturedFrame,
+        snapshot: CapturedFrame,
         outcome: CaptureOutcome,
         editing_pin: Option<HWND>,
     ) {
@@ -315,8 +337,10 @@ impl AppController {
                 Err(err) => error!("failed to copy color: {err}"),
             },
             CaptureOutcome::CopyImage(rect) => {
-                self.remember_selection(rect);
-                let Some(cropped) = snapshot.crop_global(rect) else {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
                     return;
                 };
                 self.archive_capture(&cropped, "复制", true);
@@ -330,8 +354,10 @@ impl AppController {
                 }
             }
             CaptureOutcome::SaveImage(rect) => {
-                self.remember_selection(rect);
-                let Some(cropped) = snapshot.crop_global(rect) else {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
                     return;
                 };
                 self.archive_capture(&cropped, "保存", false);
@@ -342,25 +368,29 @@ impl AppController {
                 }
             }
             CaptureOutcome::PinImage(rect) => {
-                self.remember_selection(rect);
-                let Some(cropped) = snapshot.crop_global(rect) else {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
                     return;
                 };
                 self.archive_capture(&cropped, "贴图", true);
                 if let Some(pin_hwnd) = editing_pin {
-                    if pin::replace_pin_frame(pin_hwnd, cropped.clone()) {
-                        info!("updated pinned image with annotations");
-                        return;
+                    match pin::replace_pin_frame(pin_hwnd, cropped) {
+                        Ok(()) => {
+                            info!("updated pinned image with annotations");
+                            return;
+                        }
+                        Err(frame) => return self.spawn_pin(frame),
                     }
                 }
-                match pin::spawn_pin_window(cropped) {
-                    Ok(()) => info!("pinned screenshot to desktop"),
-                    Err(err) => error!("failed to spawn pin window: {err}"),
-                }
+                self.spawn_pin(cropped);
             }
             CaptureOutcome::TranslateImage(rect) => {
-                self.remember_selection(rect);
-                let Some(cropped) = snapshot.crop_global(rect) else {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
                     return;
                 };
                 let ocr_cfg = self.config.to_ocr_config();
@@ -383,6 +413,13 @@ impl AppController {
                     Err(err) => error!("failed to start screen recording: {err}"),
                 }
             }
+        }
+    }
+
+    fn spawn_pin(&self, frame: CapturedFrame) {
+        match pin::spawn_pin_window(frame) {
+            Ok(()) => info!("pinned screenshot to desktop"),
+            Err(err) => error!("failed to spawn pin window: {err}"),
         }
     }
 }
@@ -480,7 +517,14 @@ fn run_app() -> Result<(), PlatformError> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
         SetTimer(hwnd, TIMER_IDLE_MAINTENANCE, IDLE_MAINTENANCE_MS, None);
     }
-    // 启动完成进入静默托盘后立即修剪初始工作集，压低常驻内存基线。
+    if !unsafe { &*controller_ptr }
+        .borrow()
+        .tray
+        .show_notification("RustPin 已启动", "RustPin 正在系统托盘运行。")
+    {
+        warn!("failed to send RustPin startup notification");
+    }
+    // 启动完成后立即修剪初始工作集，压低常驻内存基线。
     rustpin_platform::trim_working_set();
 
     let mut msg = MSG::default();
@@ -629,6 +673,14 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn capture_image(snapshot: CapturedFrame, rect: PhysicalRect) -> Option<CapturedFrame> {
+    if snapshot.bounds == rect {
+        Some(snapshot)
+    } else {
+        snapshot.crop_global(rect)
     }
 }
 

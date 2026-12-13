@@ -198,15 +198,15 @@ pub fn apply_pin_preferences(card_style: &str, double_click: &str, default_topmo
     }
 }
 
-/// 用二次标注后的新图像原位更新指定贴图窗口；若窗口已关闭则返回 `false`。
-pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> bool {
+/// 用二次标注后的新图像原位更新贴图；窗口已关闭时归还待显示的图像。
+pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> Result<(), CapturedFrame> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return false;
+            return Err(new_frame);
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
         if ptr.is_null() {
-            return false;
+            return Err(new_frame);
         }
         let state = &mut *ptr;
         state.frame = new_frame;
@@ -216,7 +216,7 @@ pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> bool {
             present_layered_pin(hwnd, state, None);
         }
         let _ = ShowWindow(hwnd, SW_SHOWNA);
-        true
+        Ok(())
     }
 }
 
@@ -745,10 +745,6 @@ fn ocr_pin(state: &PinState) {
 }
 
 unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {
-    let ctrl_raw = CONTROLLER_HWND.load(Ordering::Relaxed);
-    if ctrl_raw == 0 {
-        return;
-    }
     let m = state.metrics();
     let mut frame = state.frame.clone();
     let mut rc = RECT::default();
@@ -756,13 +752,31 @@ unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {
         frame.bounds.x = rc.left + m.img_offset_x();
         frame.bounds.y = rc.top + m.img_offset_y();
     }
+    if let Err(err) = post_annotation_request(hwnd, frame) {
+        error!("failed to open pin annotation editor: {err}");
+    }
+}
+
+pub fn post_annotation_request(hwnd: HWND, frame: CapturedFrame) -> windows::core::Result<()> {
+    let controller = HWND(CONTROLLER_HWND.load(Ordering::Relaxed) as *mut _);
+    if controller.0.is_null() {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_HANDLE,
+        ));
+    }
     let payload = Box::into_raw(Box::new((hwnd, frame)));
-    let _ = PostMessageW(
-        HWND(ctrl_raw as *mut _),
-        WM_PIN_ANNOTATE,
-        WPARAM(0),
-        LPARAM(payload as isize),
-    );
+    unsafe {
+        let result = PostMessageW(
+            controller,
+            WM_PIN_ANNOTATE,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        );
+        if result.is_err() {
+            drop(Box::from_raw(payload));
+        }
+        result
+    }
 }
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {

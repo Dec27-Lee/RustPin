@@ -22,8 +22,9 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_LEFT, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PERIOD, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
@@ -31,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_USER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::canvas::ToolKind;
@@ -41,8 +42,8 @@ use crate::config::AnnotationPrefs;
 
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
-    CaptureOutcome, CaptureSession, HitTarget, PolylineHit, ResizeHandle, ShapeHit, StyleAction,
-    StylePopover, StyleWidget, ToolbarMenu,
+    CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle, ShapeHit,
+    StyleAction, StylePopover, StyleWidget, ToolbarMenu,
 };
 use crate::text::FontSet;
 
@@ -116,6 +117,7 @@ impl Drop for BackBuffer {
 struct SharedState {
     controller: HWND,
     session: CaptureSession,
+    pin_viewport: Option<PinViewport>,
     windows: Vec<HWND>,
     self_invalidated: Vec<bool>,
     force_full_blit: Vec<bool>,
@@ -123,6 +125,49 @@ struct SharedState {
     outcome: Option<CaptureOutcome>,
     snap_cancel: Arc<AtomicBool>,
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
+}
+
+pub struct PinViewport {
+    frame: CapturedFrame,
+    screen_rect: PhysicalRect,
+}
+
+impl PinViewport {
+    pub fn new(mut frame: CapturedFrame, monitor: &MonitorInfo) -> Self {
+        let mb = monitor.bounds;
+        let scale = monitor.scale_factor().clamp(1.0, 3.0);
+        let side = ((16.0 * scale).round() as u32).min(mb.width / 8);
+        let top = ((34.0 * scale).round() as u32).min(mb.height / 8);
+        let bottom = ((124.0 * scale).round() as u32).min(mb.height / 3);
+        let available_w = mb.width - side * 2;
+        let available_h = mb.height - top - bottom;
+        let width = frame.width().min(available_w);
+        let height = frame.height().min(available_h);
+        let x = mb.x + (side + (available_w - width) / 2) as i32;
+        let y = mb.y + (top + (available_h - height) / 2) as i32;
+        frame.bounds.x = x;
+        frame.bounds.y = y;
+        Self {
+            frame,
+            screen_rect: PhysicalRect::new(x, y, width, height),
+        }
+    }
+
+    fn copy_visible_pixels(&self, snapshot: &mut CapturedFrame, visible: PhysicalRect) {
+        let source_x = (visible.x - self.frame.bounds.x) as usize * 4;
+        let source_y = (visible.y - self.frame.bounds.y) as usize;
+        let dest_x = (visible.x - snapshot.bounds.x) as usize * 4;
+        let dest_y = (visible.y - snapshot.bounds.y) as usize;
+        let source_stride = self.frame.width() as usize * 4;
+        let dest_stride = snapshot.width() as usize * 4;
+        let row_bytes = visible.width as usize * 4;
+        for row in 0..visible.height as usize {
+            let src = (source_y + row) * source_stride + source_x;
+            let dst = (dest_y + row) * dest_stride + dest_x;
+            snapshot.bgra[dst..dst + row_bytes]
+                .copy_from_slice(&self.frame.bgra[src..src + row_bytes]);
+        }
+    }
 }
 
 impl SharedState {
@@ -152,6 +197,50 @@ impl SharedState {
             }
         }
     }
+
+    fn pin_view_offset(&self) -> PhysicalPoint {
+        if let Some((viewport, visible)) = self.pin_viewport.as_ref().zip(self.session.selection) {
+            PhysicalPoint::new(
+                visible.x - viewport.screen_rect.x,
+                visible.y - viewport.screen_rect.y,
+            )
+        } else {
+            PhysicalPoint::default()
+        }
+    }
+
+    fn scroll_pin_view(&mut self, dx: i32, dy: i32) {
+        if self.session.drag != DragMode::Idle || self.session.color_picker.is_some() {
+            return;
+        }
+        let Some((viewport, visible)) = self.pin_viewport.as_ref().zip(self.session.selection)
+        else {
+            return;
+        };
+        let target = PhysicalRect::new(
+            visible.x.saturating_add(dx),
+            visible.y.saturating_add(dy),
+            visible.width,
+            visible.height,
+        )
+        .clamp_within(&viewport.frame.bounds);
+        if visible == target {
+            return;
+        }
+
+        // 保留画布坐标，只移动显示器的绘制原点和视口，标注在滚动前后始终指向同一原图像素。
+        let (dx, dy) = (target.x - visible.x, target.y - visible.y);
+        let session = &mut self.session;
+        session.monitors[0].bounds = session.monitors[0].bounds.translated(dx, dy);
+        session.snapshot.bounds = session.snapshot.bounds.translated(dx, dy);
+        session.selection = Some(target);
+        viewport.copy_visible_pixels(&mut session.snapshot, target);
+        session.on_mouse_move(PhysicalPoint::new(
+            session.cursor.x + dx,
+            session.cursor.y + dy,
+        ));
+        self.invalidate_all();
+    }
 }
 
 struct WindowCtx {
@@ -161,6 +250,7 @@ struct WindowCtx {
     cache: MonitorCache,
     fonts: FontSet,
     render_state: MonitorRenderState,
+    last_monitor_bounds: PhysicalRect,
     last_rendered_epoch: u64,
     presented_once: bool,
 }
@@ -189,13 +279,13 @@ impl OverlayInner {
 }
 
 /// 截图蒙层启动偏好与初始状态配置。
-#[derive(Debug, Clone, Default)]
 pub struct OverlayOptions {
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
     pub last_selection: Option<PhysicalRect>,
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
+    pub pin_viewport: Option<PinViewport>,
 }
 
 /// 为每块显示器独立创建物理像素 1:1 贴合的全屏无边框 Overlay，规避混合 DPI 跨屏模糊与错位。
@@ -239,10 +329,16 @@ impl ActiveOverlay {
             session.selection = Some(sel);
             session.hovered_snap = None;
         }
+        if let Some(viewport) = &options.pin_viewport {
+            session.pin_image_bounds = Some(viewport.frame.bounds);
+            session.selection = Some(viewport.screen_rect);
+            viewport.copy_visible_pixels(&mut session.snapshot, viewport.screen_rect);
+        }
 
         let shared = Rc::new(RefCell::new(SharedState {
             controller,
             session,
+            pin_viewport: options.pin_viewport,
             windows: Vec::with_capacity(monitors.len()),
             self_invalidated: vec![false; monitors.len()],
             force_full_blit: vec![false; monitors.len()],
@@ -274,6 +370,7 @@ impl ActiveOverlay {
                 cache,
                 fonts,
                 render_state,
+                last_monitor_bounds: b,
                 last_rendered_epoch: 0,
                 presented_once: false,
             });
@@ -332,23 +429,25 @@ impl ActiveOverlay {
 
             // 后台异步扫描可见窗口的 UIA 控件树，完成后通知主线程刷新最小单元吸附。
             let notify_raw = focus_hwnd.0 as isize;
-            std::thread::spawn(move || {
-                let elements = collect_window_elements(&uia_targets, &snap_cancel);
-                if snap_cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(mut guard) = pending_elements.lock() {
-                    *guard = Some(elements);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(notify_raw as *mut _),
-                        WM_SNAP_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+            if !uia_targets.is_empty() {
+                std::thread::spawn(move || {
+                    let elements = collect_window_elements(&uia_targets, &snap_cancel);
+                    if snap_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut guard) = pending_elements.lock() {
+                        *guard = Some(elements);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(notify_raw as *mut _),
+                            WM_SNAP_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
         }
 
         Ok(Self {
@@ -364,8 +463,12 @@ impl ActiveOverlay {
             .unwrap_or_else(|_| unreachable!("all overlay windows are destroyed"))
             .into_inner();
         let prefs = state.session.export_annotation_prefs();
-        let mut snapshot = state.session.snapshot;
-        state.session.canvas.composite_onto_frame(&mut snapshot);
+        let mut snapshot = state
+            .pin_viewport
+            .map_or(state.session.snapshot, |view| view.frame);
+        if !matches!(state.outcome, None | Some(CaptureOutcome::Cancelled)) {
+            state.session.canvas.composite_onto_frame(&mut snapshot);
+        }
         (snapshot, state.outcome, prefs)
     }
 }
@@ -455,6 +558,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let epoch = shared.render_epoch;
                 if ctx.last_rendered_epoch != epoch {
                     let monitor = &shared.session.monitors[idx];
+                    if ctx.last_monitor_bounds != monitor.bounds {
+                        ctx.render_state = MonitorRenderState::default();
+                        ctx.last_monitor_bounds = monitor.bounds;
+                    }
                     let output = render_monitor_incremental(
                         &shared.session,
                         monitor,
@@ -512,8 +619,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_SETCURSOR => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let gp = PhysicalPoint::new(pt.x, pt.y);
             let shared = ctx.shared.borrow();
+            let offset = shared.pin_view_offset();
+            let gp = PhysicalPoint::new(pt.x + offset.x, pt.y + offset.y);
             let cursor_id = if let Some(picker) = &shared.session.color_picker {
                 if picker.eyedropper_active {
                     IDC_CROSS
@@ -661,11 +769,26 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
-            let step = if delta > 0 { 1 } else { -1 };
+            if delta == 0 {
+                return LRESULT(0);
+            }
             let mut shared = ctx.shared.borrow_mut();
-            if shared.session.handle_wheel(step) {
+            let step = delta.signum();
+            let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if shared.pin_viewport.is_some() && shared.session.color_picker.is_none() && !ctrl_down
+            {
+                let scale = shared.session.monitors[0].scale_factor().clamp(1.0, 3.0);
+                let pixels = (delta as f32 * scale * 0.8).round() as i32;
+                if msg == WM_MOUSEHWHEEL {
+                    shared.scroll_pin_view(pixels, 0);
+                } else if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                    shared.scroll_pin_view(-pixels, 0);
+                } else {
+                    shared.scroll_pin_view(0, -pixels);
+                }
+            } else if msg == WM_MOUSEWHEEL && shared.session.handle_wheel(step) {
                 shared.invalidate_all();
             }
             LRESULT(0)
@@ -859,6 +982,37 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
     }
 
+    if shared.pin_viewport.is_some() {
+        let view = shared
+            .session
+            .selection
+            .expect("pin viewport has a selection");
+        let (page_x, page_y) = (view.width as i32 * 9 / 10, view.height as i32 * 9 / 10);
+        let (dx, dy) = match vk {
+            x if x == VK_PRIOR.0 => {
+                if shift_down {
+                    (-page_x, 0)
+                } else {
+                    (0, -page_y)
+                }
+            }
+            x if x == VK_NEXT.0 => {
+                if shift_down {
+                    (page_x, 0)
+                } else {
+                    (0, page_y)
+                }
+            }
+            x if x == VK_HOME.0 => (i32::MIN, i32::MIN),
+            x if x == VK_END.0 => (i32::MAX, i32::MAX),
+            _ => (0, 0),
+        };
+        if dx != 0 || dy != 0 {
+            shared.scroll_pin_view(dx, dy);
+            return;
+        }
+    }
+
     match vk {
         x if x == VK_ESCAPE.0 => {
             if shared.session.toolbar_menu != ToolbarMenu::None {
@@ -983,8 +1137,9 @@ fn nudge_cursor(shared: &mut SharedState, dx: i32, dy: i32) {
     let bounds = shared.session.desktop_bounds();
     let nx = (shared.session.cursor.x + dx).clamp(bounds.x, bounds.right() - 1);
     let ny = (shared.session.cursor.y + dy).clamp(bounds.y, bounds.bottom() - 1);
+    let offset = shared.pin_view_offset();
     unsafe {
-        let _ = SetCursorPos(nx, ny);
+        let _ = SetCursorPos(nx - offset.x, ny - offset.y);
     }
     shared.session.on_mouse_move(PhysicalPoint::new(nx, ny));
     shared.invalidate_all();
@@ -1001,5 +1156,96 @@ fn adjust_selection_by_key(shared: &mut SharedState, dx: i32, dy: i32, fast: boo
         shared.invalidate_all();
     } else {
         nudge_cursor(shared, dx * step, dy * step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustpin_core::Rgba;
+
+    #[test]
+    fn annotates_the_last_pixels_of_a_scrolled_pin_without_cropping() {
+        let monitor = MonitorInfo {
+            id: 0,
+            name: String::new(),
+            bounds: PhysicalRect::new(-320, 40, 320, 240),
+            dpi: 96,
+            is_primary: false,
+        };
+        let white = [255; 4];
+        let marker = [17, 25, 29, 255];
+        let mut frame = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 400, 900),
+            bgra: white.repeat(400 * 900),
+        };
+        frame.bgra[400 * 900 * 4 - 4..].copy_from_slice(&marker);
+
+        let viewport = PinViewport::new(frame, &monitor);
+        let image_bounds = viewport.frame.bounds;
+        let screen_rect = viewport.screen_rect;
+        let mut session = CaptureSession::new(
+            CapturedFrame {
+                bounds: monitor.bounds,
+                bgra: vec![0; 320 * 240 * 4],
+            },
+            vec![monitor],
+            Vec::new(),
+            PhysicalPoint::new(screen_rect.x + 10, screen_rect.y + 10),
+        );
+        session.pin_image_bounds = Some(image_bounds);
+        session.selection = Some(screen_rect);
+        viewport.copy_visible_pixels(&mut session.snapshot, screen_rect);
+        let mut state = SharedState {
+            controller: HWND::default(),
+            session,
+            pin_viewport: Some(viewport),
+            windows: Vec::new(),
+            self_invalidated: Vec::new(),
+            force_full_blit: Vec::new(),
+            render_epoch: 0,
+            outcome: None,
+            snap_cancel: Arc::new(AtomicBool::new(false)),
+            pending_elements: Arc::new(Mutex::new(None)),
+        };
+
+        let start = state.session.cursor;
+        state.session.canvas.toggle_tool(ToolKind::Pen);
+        state.session.canvas.set_color(Rgba::new(255, 0, 0, 255));
+        state.session.on_left_down(start);
+        state
+            .session
+            .on_left_up(PhysicalPoint::new(start.x + 16, start.y));
+
+        state.scroll_pin_view(i32::MAX, i32::MAX);
+        let view = state.session.selection.unwrap();
+        assert_eq!(view.right(), image_bounds.right());
+        assert_eq!(view.bottom(), image_bounds.bottom());
+        assert_eq!(
+            state
+                .session
+                .snapshot
+                .pixel_at_global(PhysicalPoint::new(view.right() - 1, view.bottom() - 1)),
+            Some(Rgba::from_bgra(marker))
+        );
+        let end = PhysicalPoint::new(view.right() - 32, view.bottom() - 8);
+        state.session.on_left_down(end);
+        state
+            .session
+            .on_left_up(PhysicalPoint::new(end.x + 16, end.y));
+        assert!(
+            matches!(state.session.confirm_copy(), Some(CaptureOutcome::CopyImage(rect)) if rect == image_bounds)
+        );
+
+        let mut exported = state.pin_viewport.take().unwrap().frame;
+        state.session.canvas.composite_onto_frame(&mut exported);
+        assert_eq!(exported.bounds, image_bounds);
+        for point in [start, end] {
+            let color = exported
+                .pixel_at_global(PhysicalPoint::new(point.x + 8, point.y))
+                .unwrap();
+            assert!(color.g < 200, "missing pen stroke at {point:?}");
+        }
+        assert_eq!(exported.bgra[exported.bgra.len() - 4..], marker);
     }
 }

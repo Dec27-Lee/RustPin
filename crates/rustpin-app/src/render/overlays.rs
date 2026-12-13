@@ -16,6 +16,7 @@ pub(super) fn collect_region_frame_bounds(
     mb: PhysicalRect,
     scale: f32,
     with_handles: bool,
+    label: &str,
     mon_local: PhysicalRect,
     out: &mut Vec<PhysicalRect>,
 ) {
@@ -72,8 +73,7 @@ pub(super) fn collect_region_frame_bounds(
     }
 
     if lx + lw > 0 && lx < mb.width as i32 && ly + lh > 0 && ly < mb.height as i32 {
-        let label = format!("{} × {}", sel.width, sel.height);
-        let pill_w = measure_text_width(&label, TextStyle::UiSemibold, scale).ceil() as i32
+        let pill_w = measure_text_width(label, TextStyle::UiSemibold, scale).ceil() as i32
             + (20.0 * scale).round() as i32;
         let pill_h = (26.0 * scale).round() as i32;
         let gap = (10.0 * scale).round() as i32;
@@ -169,6 +169,7 @@ pub(super) fn draw_region_frame(
     mb: PhysicalRect,
     scale: f32,
     with_handles: bool,
+    label: &str,
     texts: &mut Vec<TextRun>,
 ) {
     let lx = sel.x - mb.x;
@@ -211,8 +212,7 @@ pub(super) fn draw_region_frame(
     }
 
     if lx + lw > 0 && lx < mb.width as i32 && ly + lh > 0 && ly < mb.height as i32 {
-        let label = format!("{} × {}", sel.width, sel.height);
-        let pill_w = measure_text_width(&label, TextStyle::UiSemibold, scale).ceil() as i32
+        let pill_w = measure_text_width(label, TextStyle::UiSemibold, scale).ceil() as i32
             + (20.0 * scale).round() as i32;
         let pill_h = (26.0 * scale).round() as i32;
         let gap = (10.0 * scale).round() as i32;
@@ -235,7 +235,7 @@ pub(super) fn draw_region_frame(
             y: pill_y,
             width: pill_w,
             height: pill_h,
-            text: label,
+            text: label.to_owned(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
             color: TEXT_PRIMARY,

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use rustpin_capture::gdi::capture_gdi;
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
@@ -50,11 +51,15 @@ const DIRECTION_POPUP_WIDTH_BASE: f32 = 136.0;
 const TIMER_CAPTURE: usize = 1;
 const TIMER_AUTO_SCROLL: usize = 2;
 const HOTKEY_ESC_STITCH: i32 = 0x5101;
+const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(275);
+const AUTO_SCROLL_SETTLE: Duration = Duration::from_millis(165);
+const AUTO_SCROLL_IDLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StitchBtn {
     Direction,
     AutoScroll,
+    Annotate,
     Pin,
     Save,
     Cancel,
@@ -79,6 +84,7 @@ impl StitchBtn {
                     }
                 }
             }
+            Self::Annotate => ("标注", &[]),
             Self::Pin => ("贴图", &[]),
             Self::Save => ("保存", &[]),
             Self::Cancel => ("取消", &["Esc"]),
@@ -101,7 +107,7 @@ struct StitchBarLayout {
     arrow_cx: f32,
     divider_x: i32,
     dir_pill_rect: PhysicalRect,
-    buttons: [StitchBtnRect; 5],
+    buttons: [StitchBtnRect; 6],
 }
 
 impl StitchBarLayout {
@@ -134,6 +140,7 @@ impl StitchBarLayout {
 
         let kinds = [
             StitchBtn::AutoScroll,
+            StitchBtn::Annotate,
             StitchBtn::Pin,
             StitchBtn::Save,
             StitchBtn::Cancel,
@@ -142,7 +149,7 @@ impl StitchBarLayout {
         let mut buttons = [StitchBtnRect {
             kind: StitchBtn::Copy,
             rect: PhysicalRect::default(),
-        }; 5];
+        }; 6];
         for (i, kind) in kinds.into_iter().enumerate() {
             buttons[i] = StitchBtnRect {
                 kind,
@@ -319,7 +326,8 @@ struct StitchSessionState {
     stitcher: ScrollStitcher,
     auto_scrolling: bool,
     scroll_anim_phase: f32,
-    stale_ticks: u32,
+    last_auto_wheel: Option<Instant>,
+    last_progress: Instant,
     hovered: Option<StitchBtn>,
     hovering_grip: bool,
     tracking_mouse: bool,
@@ -465,7 +473,8 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
             stitcher,
             auto_scrolling: false,
             scroll_anim_phase: 0.0,
-            stale_ticks: 0,
+            last_auto_wheel: None,
+            last_progress: Instant::now(),
             hovered: None,
             hovering_grip: false,
             tracking_mouse: false,
@@ -584,7 +593,7 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
             let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
         }
     }
-    state.stale_ticks = 0;
+    state.last_auto_wheel = None;
     state.scroll_anim_phase = 0.0;
     state.direction = new_dir;
 
@@ -670,7 +679,7 @@ fn post_smooth_wheel_scroll(
         {
             return;
         }
-        // 使用细腻的 0.6 格滚轮增量配合 55ms 定时器：纵向向下为 -72，横向向右为 +72
+        // 小步滚动可以保留相邻帧的重叠区域。
         let (msg, delta): (u32, i16) = match direction {
             StitchDirection::Vertical => (WM_MOUSEWHEEL, -72),
             StitchDirection::Horizontal => (WM_MOUSEHWHEEL, 72),
@@ -885,6 +894,14 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
                         icon_color,
                     );
                 }
+                StitchBtn::Annotate => draw_toolbar_icon(
+                    &mut surface,
+                    ToolbarAction::Tool(crate::canvas::ToolKind::Pen),
+                    bcx,
+                    bcy,
+                    is,
+                    icon_color,
+                ),
                 StitchBtn::Pin => {
                     draw_toolbar_icon(&mut surface, ToolbarAction::Pin, bcx, bcy, is, icon_color)
                 }
@@ -1142,7 +1159,7 @@ unsafe extern "system" fn bar_wnd_proc(
                         if let Some(state) = slot.borrow_mut().as_mut() {
                             set_popup_open(state, false);
                             state.auto_scrolling = !state.auto_scrolling;
-                            state.stale_ticks = 0;
+                            state.last_progress = Instant::now();
                             state.scroll_anim_phase = 0.0;
                             if state.auto_scrolling {
                                 SetTimer(state.bar_hwnd, TIMER_AUTO_SCROLL, 55, None);
@@ -1156,6 +1173,24 @@ unsafe extern "system" fn bar_wnd_proc(
                             let _ = InvalidateRect(state.bar_hwnd, None, false);
                         }
                     });
+                }
+                Some(Ok(btn)) if btn.kind == StitchBtn::Annotate => {
+                    let frame = ACTIVE_STITCH.with(|slot| {
+                        let slot = slot.borrow();
+                        let state = slot.as_ref()?;
+                        let mut frame = state.stitcher.snapshot();
+                        frame.bounds.x = state.rect.x;
+                        frame.bounds.y = state.rect.y;
+                        Some(frame)
+                    });
+                    if let Some(frame) = frame {
+                        match pin::post_annotation_request(HWND::default(), frame) {
+                            Ok(()) => close_active_stitch(),
+                            Err(err) => {
+                                error!("failed to open long screenshot annotation editor: {err}")
+                            }
+                        }
+                    }
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Pin => {
                     if let Some(frame) = export_snapshot() {
@@ -1204,21 +1239,25 @@ unsafe extern "system" fn bar_wnd_proc(
                             should_close = true;
                             return;
                         }
+                        if state
+                            .last_auto_wheel
+                            .is_some_and(|last| last.elapsed() < AUTO_SCROLL_SETTLE)
+                        {
+                            return;
+                        }
                         if let Ok(frame) = capture_gdi(state.rect) {
                             match state.stitcher.add_frame(&frame) {
                                 StitchUpdate::Appended { .. } => {
-                                    state.stale_ticks = 0;
+                                    state.last_progress = Instant::now();
                                     let _ = InvalidateRect(state.bar_hwnd, None, false);
                                     sync_preview_window(state);
                                 }
-                                _ if state.auto_scrolling => {
-                                    state.stale_ticks += 1;
-                                    // 连续约 1.2 秒未产生新内容，自动停止滚动避免空跑
-                                    if state.stale_ticks >= 12 {
-                                        state.auto_scrolling = false;
-                                        let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
-                                        let _ = InvalidateRect(state.bar_hwnd, None, false);
-                                    }
+                                _ if state.auto_scrolling
+                                    && state.last_progress.elapsed() >= AUTO_SCROLL_IDLE =>
+                                {
+                                    state.auto_scrolling = false;
+                                    let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
+                                    let _ = InvalidateRect(state.bar_hwnd, None, false);
                                 }
                                 _ => {}
                             }
@@ -1237,6 +1276,13 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                     state.scroll_anim_phase = (state.scroll_anim_phase + 0.085) % 1.0;
                     let _ = InvalidateRect(state.bar_hwnd, None, false);
+                    if state
+                        .last_auto_wheel
+                        .is_some_and(|last| last.elapsed() < AUTO_SCROLL_INTERVAL)
+                    {
+                        return None;
+                    }
+                    state.last_auto_wheel = Some(Instant::now());
                     Some((
                         state.rect,
                         state.direction,

@@ -355,6 +355,7 @@ pub struct CaptureSession {
     pub hovered_snap: Option<PhysicalRect>,
     pub cursor: PhysicalPoint,
     pub selection: Option<PhysicalRect>,
+    pub pin_image_bounds: Option<PhysicalRect>,
     pub drag: DragMode,
     pub color_format: ColorFormat,
     pub arrow_group_tool: ToolKind,
@@ -388,6 +389,7 @@ impl CaptureSession {
             hovered_snap: None,
             cursor,
             selection: None,
+            pin_image_bounds: None,
             drag: DragMode::Idle,
             color_format: ColorFormat::Hex,
             arrow_group_tool: ToolKind::Arrow,
@@ -407,6 +409,44 @@ impl CaptureSession {
 
     pub fn active_highlight(&self) -> Option<PhysicalRect> {
         self.selection.or(self.hovered_snap)
+    }
+
+    pub fn region_frame(&self) -> Option<(PhysicalRect, bool)> {
+        self.selection
+            .map(|rect| (rect, self.pin_image_bounds.is_none()))
+            .or_else(|| self.hovered_snap.map(|rect| (rect, false)))
+    }
+
+    pub fn region_label(&self, rect: PhysicalRect) -> String {
+        let Some(image) = self.pin_image_bounds else {
+            return format!("{} × {}", rect.width, rect.height);
+        };
+        let mut label = format!("{} × {}", image.width, image.height);
+        if image.height > rect.height {
+            label.push_str(&format!(
+                "  ·  滚轮上下  ·  {}%",
+                (rect.y - image.y) as i64 * 100 / (image.height - rect.height) as i64
+            ));
+        }
+        if image.width > rect.width {
+            label.push_str(&format!(
+                "  ·  Shift + 滚轮左右  ·  {}%",
+                (rect.x - image.x) as i64 * 100 / (image.width - rect.width) as i64
+            ));
+        }
+        label
+    }
+
+    pub fn render_annotations(&self, dst: &mut [u8], monitor: PhysicalRect, view: PhysicalRect) {
+        self.canvas.render_onto(
+            dst,
+            monitor.width as usize,
+            monitor.height as usize,
+            PhysicalPoint::new(monitor.x, monitor.y),
+            Some(view),
+            self.pin_image_bounds
+                .map(|image| PhysicalPoint::new(image.x, image.y)),
+        );
     }
 
     pub fn attach_snap_elements(&mut self, elements_by_window: Vec<Vec<PhysicalRect>>) {
@@ -602,6 +642,9 @@ impl CaptureSession {
 
     /// 恢复上一次成功截图的选区（自动裁剪至当前虚拟桌面边界内）。
     pub fn restore_last_selection(&mut self) -> Option<PhysicalRect> {
+        if self.pin_image_bounds.is_some() {
+            return None;
+        }
         let clamped = self.last_selection?.intersect(&self.desktop_bounds())?;
         if clamped.width < MIN_SELECTION_PX || clamped.height < MIN_SELECTION_PX {
             return None;
@@ -825,7 +868,7 @@ impl CaptureSession {
         if self.is_color_picker_eyedropper() {
             return true;
         }
-        if self.color_picker.is_some() {
+        if self.color_picker.is_some() || self.pin_image_bounds.is_some() {
             return false;
         }
         !matches!(
@@ -879,11 +922,14 @@ impl CaptureSession {
             return HitTarget::Outside;
         };
 
-        for handle in ResizeHandle::ALL {
-            let hp = handle.position_on(sel);
-            if (pt.x - hp.x).abs() <= HANDLE_HIT_RADIUS && (pt.y - hp.y).abs() <= HANDLE_HIT_RADIUS
-            {
-                return HitTarget::Handle(handle);
+        if self.pin_image_bounds.is_none() {
+            for handle in ResizeHandle::ALL {
+                let hp = handle.position_on(sel);
+                if (pt.x - hp.x).abs() <= HANDLE_HIT_RADIUS
+                    && (pt.y - hp.y).abs() <= HANDLE_HIT_RADIUS
+                {
+                    return HitTarget::Handle(handle);
+                }
             }
         }
 
@@ -952,6 +998,9 @@ impl CaptureSession {
 
     /// 命中检测当前活动图形的圆角控点、8 方向缩放控点或图形内部移动区域。
     pub fn hit_active_shape(&self, pt: PhysicalPoint) -> Option<ShapeHit> {
+        if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
+            return None;
+        }
         let (_, rect, _) = self.canvas.active_shape()?;
         if let Some(cp) = self.active_shape_corner_handle() {
             let dx = pt.x - cp.x;
@@ -972,6 +1021,9 @@ impl CaptureSession {
 
     /// 命中检测当前活动折线的顶点控点或线段主体（供二次拖拽微调折点/整体移动）。
     pub fn hit_active_polyline(&self, pt: PhysicalPoint) -> Option<PolylineHit> {
+        if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
+            return None;
+        }
         let pts = self.canvas.active_polyline()?;
         for (i, &v) in pts.iter().enumerate() {
             if (pt.x - v.x).abs() <= HANDLE_HIT_RADIUS && (pt.y - v.y).abs() <= HANDLE_HIT_RADIUS {
@@ -989,6 +1041,9 @@ impl CaptureSession {
     pub fn on_left_down(&mut self, pt: PhysicalPoint) {
         self.cursor = pt;
         self.toolbar_menu = ToolbarMenu::None;
+        if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
+            return;
+        }
         if self.canvas.active_tool == Some(ToolKind::Shape) {
             if let Some((_, shape_rect, _)) = self.canvas.active_shape() {
                 if let Some(hit) = self.hit_active_shape(pt) {
@@ -1051,8 +1106,10 @@ impl CaptureSession {
                 } else if self.canvas.active_tool.is_some() {
                     self.canvas.begin_draw(pt);
                     self.drag = DragMode::Drawing { anchor: pt };
-                } else if let Some(origin) = self.selection {
-                    self.drag = DragMode::Moving { origin, grab: pt };
+                } else if self.pin_image_bounds.is_none() {
+                    if let Some(origin) = self.selection {
+                        self.drag = DragMode::Moving { origin, grab: pt };
+                    }
                 }
             }
             HitTarget::Outside => {
@@ -1132,18 +1189,28 @@ impl CaptureSession {
                     self.canvas
                         .update_polyline_preview(clamped, self.shift_down);
                 } else {
-                    self.canvas.update_draw(anchor, pt);
+                    let target = if let Some(view) =
+                        self.selection.filter(|_| self.pin_image_bounds.is_some())
+                    {
+                        PhysicalPoint::new(
+                            pt.x.clamp(view.x, view.right() - 1),
+                            pt.y.clamp(view.y, view.bottom() - 1),
+                        )
+                    } else {
+                        pt
+                    };
+                    self.canvas.update_draw(anchor, target);
                 }
             }
             DragMode::MovingShape { origin, grab } => {
-                let clamp_bounds = self.selection.unwrap_or(bounds);
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                 let moved = origin
                     .translated(pt.x - grab.x, pt.y - grab.y)
                     .clamp_within(&clamp_bounds);
                 self.canvas.update_active_shape_rect(moved);
             }
             DragMode::ResizingShape { handle, origin } => {
-                let clamp_bounds = self.selection.unwrap_or(bounds);
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                 if let Some(resized) = resize_rect(origin, handle, pt).intersect(&clamp_bounds) {
                     if resized.width >= 8 && resized.height >= 8 {
                         self.canvas.update_active_shape_rect(resized);
@@ -1175,7 +1242,7 @@ impl CaptureSession {
                 self.canvas.update_active_polyline_vertex(index, target);
             }
             DragMode::MovingPolyline { grab } => {
-                let clamp_bounds = self.selection.unwrap_or(bounds);
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                 self.canvas.translate_active_polyline(
                     &self.polyline_drag_origin,
                     pt.x - grab.x,
@@ -1279,7 +1346,7 @@ impl CaptureSession {
             }
         }
 
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self.selection.filter(|_| self.pin_image_bounds.is_none()) {
             if sel.width < MIN_SELECTION_PX || sel.height < MIN_SELECTION_PX {
                 self.selection = None;
                 self.hovered_snap = self.find_snap_rect(pt);
@@ -1323,6 +1390,8 @@ impl CaptureSession {
             self.canvas.draft = None;
             self.drag = DragMode::Idle;
             None
+        } else if self.pin_image_bounds.is_some() {
+            Some(CaptureOutcome::Cancelled)
         } else if self.selection.is_some() {
             self.selection = None;
             self.canvas.clear();
@@ -1345,16 +1414,24 @@ impl CaptureSession {
             return None;
         }
         let sel = self.selection?;
-        sel.contains(pt).then_some(CaptureOutcome::CopyImage(sel))
+        sel.contains(pt).then_some(CaptureOutcome::CopyImage(
+            self.pin_image_bounds.unwrap_or(sel),
+        ))
     }
 
     pub fn nudge(&mut self, dx: i32, dy: i32) {
+        if self.pin_image_bounds.is_some() {
+            return;
+        }
         if let Some(sel) = self.selection {
             self.selection = Some(sel.translated(dx, dy).clamp_within(&self.desktop_bounds()));
         }
     }
 
     pub fn resize_by(&mut self, dw: i32, dh: i32) {
+        if self.pin_image_bounds.is_some() {
+            return;
+        }
         let Some(sel) = self.selection else {
             return;
         };
@@ -1367,12 +1444,16 @@ impl CaptureSession {
     }
 
     pub fn select_all(&mut self) {
+        if self.pin_image_bounds.is_some() {
+            return;
+        }
         self.selection = Some(self.desktop_bounds());
         self.drag = DragMode::Idle;
     }
 
     fn target_rect_or_desktop(&self) -> PhysicalRect {
-        self.selection
+        self.pin_image_bounds
+            .or(self.selection)
             .or(self.hovered_snap)
             .unwrap_or_else(|| self.desktop_bounds())
     }
@@ -1398,11 +1479,17 @@ impl CaptureSession {
     }
 
     pub fn confirm_long_screenshot(&self) -> Option<CaptureOutcome> {
+        if self.pin_image_bounds.is_some() {
+            return None;
+        }
         let rect = self.target_rect_or_desktop();
         (!rect.is_empty()).then_some(CaptureOutcome::LongScreenshot(rect))
     }
 
     pub fn confirm_record_screen(&self) -> Option<CaptureOutcome> {
+        if self.pin_image_bounds.is_some() {
+            return None;
+        }
         let rect = self.target_rect_or_desktop();
         (!rect.is_empty()).then_some(CaptureOutcome::RecordScreen(rect))
     }

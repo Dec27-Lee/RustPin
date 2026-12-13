@@ -235,9 +235,7 @@ pub fn render_monitor(
     blit_cached_background(session, mb, cache, dst_bgra);
 
     if let Some(sel) = session.selection {
-        session
-            .canvas
-            .render_onto(dst_bgra, w, h, PhysicalPoint::new(mb.x, mb.y), Some(sel));
+        session.render_annotations(dst_bgra, mb, sel);
     }
 
     let mut surface = Surface {
@@ -247,13 +245,21 @@ pub fn render_monitor(
     };
     let mut texts = Vec::with_capacity(5);
 
-    if let Some(sel) = session.selection {
-        draw_region_frame(&mut surface, sel, mb, scale, true, &mut texts);
+    if let Some((rect, with_handles)) = session.region_frame() {
+        draw_region_frame(
+            &mut surface,
+            rect,
+            mb,
+            scale,
+            with_handles,
+            &session.region_label(rect),
+            &mut texts,
+        );
+    }
+    if session.selection.is_some() {
         draw_active_shape_handles(&mut surface, session, mb, scale, &mut texts);
         draw_toolbar(&mut surface, session, mb, scale, &mut texts);
         draw_style_bar(&mut surface, session, mb, scale, &mut texts);
-    } else if let Some(snap) = session.hovered_snap {
-        draw_region_frame(&mut surface, snap, mb, scale, false, &mut texts);
     }
 
     if session.show_ruler {
@@ -332,10 +338,7 @@ pub fn render_monitor_incremental(
     }
 
     // 1: 选区/吸附边框、8 点手柄与尺寸胶囊层
-    let region_target = session
-        .selection
-        .map(|s| (s, true))
-        .or_else(|| session.hovered_snap.map(|s| (s, false)));
+    let region_target = session.region_frame();
     if let Some((rect, with_handles)) = region_target {
         curr_keys[LAYER_REGION] = LayerKey::Region { rect, with_handles };
         collect_region_frame_bounds(
@@ -343,6 +346,7 @@ pub fn render_monitor_incremental(
             mb,
             scale,
             with_handles,
+            &session.region_label(rect),
             mon_local,
             &mut curr_rects[LAYER_REGION],
         );
@@ -677,13 +681,7 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_CANVAS] {
         if let Some(sel) = session.selection {
             if session.canvas.has_renderables() {
-                session.canvas.render_onto(
-                    dst_bgra,
-                    w,
-                    h,
-                    PhysicalPoint::new(mb.x, mb.y),
-                    Some(sel),
-                );
+                session.render_annotations(dst_bgra, mb, sel);
             }
         }
     }
@@ -696,7 +694,15 @@ pub fn render_monitor_incremental(
 
     if redraw[LAYER_REGION] {
         if let Some((rect, with_handles)) = region_target {
-            draw_region_frame(&mut surface, rect, mb, scale, with_handles, &mut texts);
+            draw_region_frame(
+                &mut surface,
+                rect,
+                mb,
+                scale,
+                with_handles,
+                &session.region_label(rect),
+                &mut texts,
+            );
         }
     }
     if redraw[LAYER_SHAPE_HANDLES] && session.selection.is_some() {

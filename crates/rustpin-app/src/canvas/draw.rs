@@ -20,6 +20,7 @@ pub(super) fn draw_annotation(
     height: usize,
     origin: PhysicalPoint,
     clip: Option<PhysicalRect>,
+    watermark_origin: Option<PhysicalPoint>,
 ) {
     match item {
         Annotation::Mosaic {
@@ -177,8 +178,20 @@ pub(super) fn draw_annotation(
             offset_y,
         } => {
             draw_watermark_tile(
-                text, *color, *font_size, *opacity, *angle_deg, *spacing, *offset_x, *offset_y,
-                bgra, width, height, origin, clip,
+                text,
+                *color,
+                *font_size,
+                *opacity,
+                *angle_deg,
+                *spacing,
+                *offset_x,
+                *offset_y,
+                bgra,
+                width,
+                height,
+                origin,
+                clip,
+                watermark_origin,
             );
         }
     }
@@ -269,6 +282,7 @@ fn draw_watermark_tile(
     height: usize,
     origin: PhysicalPoint,
     clip: Option<PhysicalRect>,
+    watermark_origin: Option<PhysicalPoint>,
 ) {
     let trimmed = text.trim();
     if trimmed.is_empty() || opacity == 0 || width == 0 || height == 0 {
@@ -330,14 +344,17 @@ fn draw_watermark_tile(
         let step_y = (th + ((spacing as f32 * 0.72).round() as i32)).max(th + 20);
         let alpha_scale = (opacity.clamp(1, 100) as u32 * color.a as u32) / 100;
 
-        let base_x = area.x - origin.x + offset_x.rem_euclid(step_x) - step_x;
-        let base_y = area.y - origin.y + offset_y.rem_euclid(step_y) - step_y;
+        let anchor = watermark_origin.unwrap_or(PhysicalPoint::new(area.x, area.y));
+        let base_x = anchor.x - origin.x + offset_x.rem_euclid(step_x) - step_x;
+        let base_y = anchor.y - origin.y + offset_y.rem_euclid(step_y) - step_y;
 
-        let mut row_idx = 0i32;
-        let mut ty = base_y;
+        let mut row_idx = ((clip_y0 - base_y - th).div_euclid(step_y) + 1).max(0);
+        let mut ty = base_y + row_idx * step_y;
         while ty < clip_y1 {
             let stagger = if row_idx % 2 != 0 { step_x / 2 } else { 0 };
-            let mut tx = base_x - stagger;
+            let row_x = base_x - stagger;
+            let first_col = ((clip_x0 - row_x - tw).div_euclid(step_x) + 1).max(0);
+            let mut tx = row_x + first_col * step_x;
             while tx < clip_x1 {
                 let y_start = (clip_y0 - ty).max(0);
                 let y_end = (clip_y1 - ty).min(th);

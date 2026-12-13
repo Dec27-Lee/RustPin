@@ -1421,9 +1421,10 @@ impl AnnotationCanvas {
         height: usize,
         origin: PhysicalPoint,
         clip: Option<PhysicalRect>,
+        watermark_origin: Option<PhysicalPoint>,
     ) {
         for item in self.items.iter().chain(self.draft.iter()) {
-            draw_annotation(item, bgra, width, height, origin, clip);
+            draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
         }
         if let Some(pd) = &self.polyline_draft {
             let mut phase = 0.0f32;
@@ -1549,7 +1550,7 @@ impl AnnotationCanvas {
         let origin = PhysicalPoint::new(frame.bounds.x, frame.bounds.y);
         let w = frame.width() as usize;
         let h = frame.height() as usize;
-        self.render_onto(&mut frame.bgra, w, h, origin, None);
+        self.render_onto(&mut frame.bgra, w, h, origin, None, None);
     }
 }
 

@@ -46,7 +46,12 @@ impl CaptureSession {
         let m = ToolbarTheme::for_scale(monitor.scale_factor());
         let div_w = m.divider_w;
         let chevron_w = (16.0 * m.scale).round() as i32;
-        let count = ToolbarAction::ALL.len() as i32;
+        let editing_pin = self.pin_image_bounds.is_some();
+        let count = if editing_pin {
+            13
+        } else {
+            ToolbarAction::ALL.len() as i32
+        };
         let bar_w = m.pad_x * 2
             + m.grip_w
             + m.btn_size * count
@@ -83,6 +88,14 @@ impl CaptureSession {
             } else if i == 8 {
                 dividers[1] = cx + div_w / 2;
                 cx += div_w;
+            }
+            if editing_pin
+                && matches!(
+                    raw_action,
+                    ToolbarAction::LongScreenshot | ToolbarAction::RecordScreen
+                )
+            {
+                continue;
             }
             let action = if i == 2 {
                 ToolbarAction::Tool(self.arrow_group_tool)
@@ -1023,7 +1036,7 @@ impl CaptureSession {
             }
             ToolbarAction::Translate => {
                 self.toolbar_menu = ToolbarMenu::None;
-                self.selection.map(CaptureOutcome::TranslateImage)
+                self.confirm_translate()
             }
             ToolbarAction::Pin => {
                 self.toolbar_menu = ToolbarMenu::None;
