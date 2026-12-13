@@ -13,7 +13,7 @@
 
 <br />
 
-<a href="docs/media/demo.gif">查看 RustPin 截图、标注与贴图演示</a>
+<img src="docs/media/demo.gif" alt="RustPin 截图、标注与贴图演示" width="900" />
 
 <sub>演示内容：智能 UI 吸附 & 11×11 放大镜取色 → 像素标尺 → 实时圆角矩形控点 → 箭头 / 序号 / 马赛克标注 → 一键贴图（F2）蓝光晕悬浮效果</sub>
 
