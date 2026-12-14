@@ -10,10 +10,19 @@ use crate::error::PlatformError;
 pub const HOTKEY_CAPTURE_ID: i32 = 1;
 pub const HOTKEY_PIN_ID: i32 = 2;
 pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
+pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
+pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
 pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
 pub const DEFAULT_PIN_HOTKEY: &str = "F3";
 pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
+
+/// 判断给定 `WM_HOTKEY` ID 是否属于截图快捷键（主快捷键或附加自定义快捷键）。
+pub const fn is_capture_hotkey_id(id: i32) -> bool {
+    id == HOTKEY_CAPTURE_ID
+        || (id >= HOTKEY_CAPTURE_EXTRA_BASE_ID
+            && id < HOTKEY_CAPTURE_EXTRA_BASE_ID + MAX_EXTRA_CAPTURE_HOTKEYS as i32)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHotKey {
@@ -194,6 +203,18 @@ impl HotKeyRegistration {
         Self::register_single(hwnd, HOTKEY_CAPTURE_ID, preferred, DEFAULT_CAPTURE_HOTKEY)
     }
 
+    /// 注册第 `index` 个附加全局截图快捷键（不回退默认值）。
+    pub fn register_capture_extra(
+        hwnd: HWND,
+        index: usize,
+        spec: &str,
+    ) -> Result<Self, PlatformError> {
+        if index >= MAX_EXTRA_CAPTURE_HOTKEYS || spec.trim().is_empty() {
+            return Err(PlatformError::HotkeyRegistrationFailed);
+        }
+        Self::register_spec(hwnd, HOTKEY_CAPTURE_EXTRA_BASE_ID + index as i32, spec)
+    }
+
     /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
     pub fn register_pin(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
         Self::register_single(hwnd, HOTKEY_PIN_ID, preferred, DEFAULT_PIN_HOTKEY)
@@ -221,6 +242,10 @@ impl HotKeyRegistration {
         } else {
             target
         };
+        Self::register_spec(hwnd, id, spec)
+    }
+
+    fn register_spec(hwnd: HWND, id: i32, spec: &str) -> Result<Self, PlatformError> {
         let Some(parsed) = parse_hotkey(spec) else {
             warn!("invalid hotkey '{spec}'");
             return Err(PlatformError::HotkeyRegistrationFailed);
@@ -276,6 +301,20 @@ mod tests {
         let toggle = parse_hotkey("Shift+F3").unwrap();
         assert_eq!(toggle.label, "Shift+F3");
         assert_eq!(toggle.vk, 0x72);
+    }
+
+    #[test]
+    fn recognizes_capture_hotkey_id_range() {
+        assert!(is_capture_hotkey_id(HOTKEY_CAPTURE_ID));
+        assert!(is_capture_hotkey_id(HOTKEY_CAPTURE_EXTRA_BASE_ID));
+        assert!(is_capture_hotkey_id(
+            HOTKEY_CAPTURE_EXTRA_BASE_ID + MAX_EXTRA_CAPTURE_HOTKEYS as i32 - 1
+        ));
+        assert!(!is_capture_hotkey_id(
+            HOTKEY_CAPTURE_EXTRA_BASE_ID + MAX_EXTRA_CAPTURE_HOTKEYS as i32
+        ));
+        assert!(!is_capture_hotkey_id(HOTKEY_PIN_ID));
+        assert!(!is_capture_hotkey_id(HOTKEY_TOGGLE_PINS_ID));
     }
 
     #[test]

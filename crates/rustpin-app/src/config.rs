@@ -2,6 +2,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustpin_core::{PhysicalRect, Rgba};
@@ -9,7 +10,15 @@ use rustpin_ocr::{
     AiApiProtocol, AiVisionOcrConfig, LocalOcrConfig, OcrConfig, OcrProviderKind, PpOcrConfig,
     WindowsOcrConfig,
 };
-use rustpin_platform::local_datetime_stamp;
+use rustpin_platform::{
+    local_datetime_stamp, parse_hotkey, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+};
 
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
@@ -18,6 +27,10 @@ use crate::canvas::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "RustPin";
+const DATA_DIR_REG_SUBKEY: PCWSTR = w!("Software\\RustPin");
+const DATA_DIR_REG_VALUE: PCWSTR = w!("DataDir");
+
+static ACTIVE_DATA_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
 
 /// 标注工具样式持久化偏好（粗细、颜色、线型、箭头、圆角、字号、序号、马赛克、水印与子工具记忆）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +76,7 @@ impl Default for AnnotationPrefs {
             shape_corner_radius: 0,
             line_style: LineStyle::Solid,
             arrow_style: ArrowStyle::OpenSingle,
-            text_size: 22,
+            text_size: 50,
             text_bold: true,
             text_italic: false,
             text_outline: true,
@@ -119,6 +132,7 @@ pub struct AppConfig {
     pub default_window_snap: bool,
     pub history_limit: usize,
     pub hotkey_capture: String,
+    pub hotkey_capture_extra: Vec<String>,
     pub hotkey_pin: String,
     pub hotkey_toggle_pins: String,
     pub recent_colors: Vec<String>,
@@ -155,6 +169,7 @@ impl Default for AppConfig {
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),
+            hotkey_capture_extra: Vec::new(),
             hotkey_pin: String::new(),
             hotkey_toggle_pins: String::new(),
             recent_colors: Vec::new(),
@@ -165,16 +180,89 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 获取配置与数据根目录（`%APPDATA%\RustPin`）。
-    pub fn app_data_dir() -> PathBuf {
+    /// 获取默认配置与数据根目录（`%APPDATA%\RustPin`）。
+    pub fn default_app_data_dir() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata).join("RustPin");
         }
         PathBuf::from("RustPinData")
     }
 
+    /// 获取当前生效的配置与数据根目录（默认 `%APPDATA%\RustPin`，可通过设置迁移至自定义路径）。
+    pub fn app_data_dir() -> PathBuf {
+        let lock = ACTIVE_DATA_DIR.get_or_init(|| RwLock::new(resolve_initial_data_dir()));
+        lock.read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| Self::default_app_data_dir())
+    }
+
+    /// 判断当前是否正在使用自定义配置与数据目录。
+    pub fn is_custom_data_dir() -> bool {
+        normalize_dir_key(&Self::app_data_dir()) != normalize_dir_key(&Self::default_app_data_dir())
+    }
+
     pub fn config_path() -> PathBuf {
         Self::app_data_dir().join("config.toml")
+    }
+
+    /// 切换配置与数据根目录（传入 `None` 表示恢复默认的 `%APPDATA%\RustPin`）。
+    ///
+    /// - 若目标目录尚无 `config.toml`，会自动迁移当前 `config.toml`、`history/` 与 `error.log` 并清理旧目录残留；
+    /// - 若目标目录已存在 `config.toml`，则直接切换并加载目标目录配置，避免覆盖已有备份。
+    pub fn change_data_dir(
+        current: &Self,
+        target: Option<&Path>,
+    ) -> Result<DataDirSwitchOutcome, String> {
+        let old_dir = Self::app_data_dir();
+        let new_dir = match target {
+            Some(p) => {
+                let s = p.to_string_lossy().trim().to_string();
+                if s.is_empty() {
+                    return Err("目标目录路径不能为空".into());
+                }
+                PathBuf::from(s)
+            }
+            None => Self::default_app_data_dir(),
+        };
+
+        if normalize_dir_key(&old_dir) == normalize_dir_key(&new_dir) {
+            return Ok(DataDirSwitchOutcome::Unchanged);
+        }
+
+        // 切换前确保当前内存配置至少已落盘（若目标目录尚无配置则随迁移一起带过去）
+        let _ = current.save_to(&old_dir.join("config.toml"));
+
+        let used_existing =
+            migrate_data_dir_files(&old_dir, &new_dir).map_err(|e| format!("迁移目录失败：{e}"))?;
+
+        let custom_reg =
+            if normalize_dir_key(&new_dir) == normalize_dir_key(&Self::default_app_data_dir()) {
+                None
+            } else {
+                Some(new_dir.as_path())
+            };
+        write_custom_data_dir_to_registry(custom_reg)
+            .map_err(|e| format!("保存数据目录路径失败：{e}"))?;
+
+        let lock = ACTIVE_DATA_DIR.get_or_init(|| RwLock::new(new_dir.clone()));
+        if let Ok(mut guard) = lock.write() {
+            *guard = new_dir.clone();
+        }
+
+        if used_existing {
+            Ok(DataDirSwitchOutcome::SwitchedExisting(Self::load_from(
+                &new_dir.join("config.toml"),
+            )))
+        } else {
+            if !new_dir.join("config.toml").is_file() {
+                current
+                    .save_to(&new_dir.join("config.toml"))
+                    .map_err(|e| format!("写入新配置文件失败：{e}"))?;
+            }
+            Ok(DataDirSwitchOutcome::Migrated(Self::load_from(
+                &new_dir.join("config.toml"),
+            )))
+        }
     }
 
     pub fn load() -> Self {
@@ -368,6 +456,12 @@ impl AppConfig {
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
         ));
+        if !self.hotkey_capture_extra.is_empty() {
+            out.push_str(&format!(
+                "hotkey_capture_extra = \"{}\"\n",
+                escape_toml(&self.hotkey_capture_extra.join("|"))
+            ));
+        }
         out.push_str(&format!(
             "hotkey_pin = \"{}\"\n",
             escape_toml(&self.hotkey_pin)
@@ -577,6 +671,16 @@ impl AppConfig {
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
                 "hotkey_capture" => cfg.hotkey_capture = unescape_toml(val),
+                "hotkey_capture_extra" => {
+                    let s = unescape_toml(val);
+                    cfg.hotkey_capture_extra = s
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .take(MAX_EXTRA_CAPTURE_HOTKEYS)
+                        .map(ToString::to_string)
+                        .collect();
+                }
                 "hotkey_pin" => cfg.hotkey_pin = unescape_toml(val),
                 "hotkey_toggle_pins" => cfg.hotkey_toggle_pins = unescape_toml(val),
                 "recent_colors" => {
@@ -740,8 +844,245 @@ impl AppConfig {
                 _ => {}
             }
         }
+        cfg.hotkey_capture_extra =
+            normalize_extra_capture_hotkeys(&cfg.hotkey_capture, cfg.hotkey_capture_extra);
         cfg
     }
+}
+
+/// 切换配置与数据目录的结果。
+#[derive(Debug, Clone)]
+pub enum DataDirSwitchOutcome {
+    Unchanged,
+    Migrated(AppConfig),
+    SwitchedExisting(AppConfig),
+}
+
+/// 规范化附加全局截图快捷键列表：解析格式化、去重（含与主快捷键冲突）并限制上限。
+pub fn normalize_extra_capture_hotkeys(primary: &str, extras: Vec<String>) -> Vec<String> {
+    let primary_effective = if primary.trim().is_empty() {
+        DEFAULT_CAPTURE_HOTKEY
+    } else {
+        primary.trim()
+    };
+    let primary_label = parse_hotkey(primary_effective)
+        .map(|p| p.label)
+        .unwrap_or_else(|| primary_effective.to_string());
+
+    let mut out = Vec::with_capacity(MAX_EXTRA_CAPTURE_HOTKEYS);
+    for raw in extras {
+        let Some(parsed) = parse_hotkey(&raw) else {
+            continue;
+        };
+        if parsed.label.eq_ignore_ascii_case(&primary_label)
+            || out
+                .iter()
+                .any(|e: &String| e.eq_ignore_ascii_case(&parsed.label))
+        {
+            continue;
+        }
+        out.push(parsed.label);
+        if out.len() >= MAX_EXTRA_CAPTURE_HOTKEYS {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let s = path.to_string_lossy().trim().replace('/', "\\");
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn resolve_initial_data_dir() -> PathBuf {
+    if let Some(custom) = read_custom_data_dir_from_registry() {
+        if !custom.as_os_str().is_empty() {
+            return custom;
+        }
+    }
+    AppConfig::default_app_data_dir()
+}
+
+fn read_custom_data_dir_from_registry() -> Option<PathBuf> {
+    unsafe {
+        let mut bytes: u32 = 0;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            DATA_DIR_REG_SUBKEY,
+            DATA_DIR_REG_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        );
+        if status != ERROR_SUCCESS || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            DATA_DIR_REG_SUBKEY,
+            DATA_DIR_REG_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_bytes),
+        );
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let val = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+        (!val.is_empty()).then(|| PathBuf::from(val))
+    }
+}
+
+fn write_custom_data_dir_to_registry(path: Option<&Path>) -> std::io::Result<()> {
+    unsafe {
+        match path {
+            Some(dir) => {
+                let mut hkey = HKEY::default();
+                let status = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    DATA_DIR_REG_SUBKEY,
+                    0,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                );
+                if status != ERROR_SUCCESS {
+                    return Err(std::io::Error::other(format!(
+                        "RegCreateKeyExW failed: {:?}",
+                        status
+                    )));
+                }
+                let wide: Vec<u16> = dir
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+                let set_status = RegSetValueExW(hkey, DATA_DIR_REG_VALUE, 0, REG_SZ, Some(bytes));
+                let _ = RegCloseKey(hkey);
+                if set_status != ERROR_SUCCESS {
+                    return Err(std::io::Error::other(format!(
+                        "RegSetValueExW failed: {:?}",
+                        set_status
+                    )));
+                }
+            }
+            None => {
+                let mut hkey = HKEY::default();
+                let open_status = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    DATA_DIR_REG_SUBKEY,
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                );
+                if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
+                    return Ok(());
+                }
+                if open_status != ERROR_SUCCESS {
+                    return Err(std::io::Error::other(format!(
+                        "RegOpenKeyExW failed: {:?}",
+                        open_status
+                    )));
+                }
+                let del_status = RegDeleteValueW(hkey, DATA_DIR_REG_VALUE);
+                let _ = RegCloseKey(hkey);
+                if del_status != ERROR_SUCCESS
+                    && del_status != ERROR_FILE_NOT_FOUND
+                    && del_status != ERROR_PATH_NOT_FOUND
+                {
+                    return Err(std::io::Error::other(format!(
+                        "RegDeleteValueW failed: {:?}",
+                        del_status
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将 `old_dir` 下的 `config.toml`、`history/` 与 `error.log` 迁移到 `new_dir`。
+///
+/// 返回 `Ok(true)` 表示目标目录已存在 `config.toml`（直接切换而不覆盖原有备份）；
+/// 返回 `Ok(false)` 表示已完成迁移并清理旧目录文件。
+fn migrate_data_dir_files(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
+    fs::create_dir_all(new_dir)?;
+    // 校验目标目录可写权限后再执行迁移，避免切换后无法保存配置与历史截图
+    let probe = new_dir.join(".rustpin_write_probe");
+    fs::write(&probe, b"ok")?;
+    let _ = fs::remove_file(&probe);
+
+    if new_dir.join("config.toml").is_file() {
+        return Ok(true);
+    }
+
+    let old_cfg = old_dir.join("config.toml");
+    if old_cfg.is_file() {
+        fs::copy(&old_cfg, new_dir.join("config.toml"))?;
+    }
+
+    let old_log = old_dir.join("error.log");
+    if old_log.is_file() {
+        let _ = fs::copy(&old_log, new_dir.join("error.log"));
+    }
+
+    let old_hist = old_dir.join("history");
+    let new_hist = new_dir.join("history");
+    if old_hist.is_dir() {
+        fs::create_dir_all(&new_hist)?;
+        for entry in fs::read_dir(&old_hist)? {
+            let entry = entry?;
+            let src = entry.path();
+            if src.is_file() {
+                let file_name = entry.file_name();
+                if file_name == "index.tsv" {
+                    continue;
+                }
+                fs::copy(&src, new_hist.join(&file_name))?;
+            }
+        }
+        let old_index = old_hist.join("index.tsv");
+        if old_index.is_file() {
+            if let Ok(content) = fs::read_to_string(&old_index) {
+                let mut rewritten = String::new();
+                for line in content.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 6 {
+                        let fname = Path::new(parts[5])
+                            .file_name()
+                            .map(|n| new_hist.join(n))
+                            .unwrap_or_else(|| PathBuf::from(parts[5]));
+                        rewritten.push_str(&format!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\n",
+                            parts[0],
+                            parts[1],
+                            parts[2],
+                            parts[3],
+                            parts[4],
+                            fname.display()
+                        ));
+                    }
+                }
+                fs::write(new_hist.join("index.tsv"), rewritten)?;
+            }
+        }
+        let _ = fs::remove_dir_all(&old_hist);
+    }
+
+    let _ = fs::remove_file(&old_cfg);
+    let _ = fs::remove_file(&old_log);
+    let _ = fs::remove_dir(old_dir);
+
+    Ok(false)
 }
 
 /// 同步 Windows 当前用户开机自启注册表项。
@@ -963,6 +1304,7 @@ mod tests {
             default_window_snap: true,
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),
+            hotkey_capture_extra: vec!["PrintScreen".into(), "Ctrl+Shift+S".into()],
             hotkey_pin: "Ctrl+Alt+P".into(),
             hotkey_toggle_pins: "Ctrl+Shift+H".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],
@@ -1025,5 +1367,64 @@ mod tests {
         cfg.push_recent_color("#000005");
         assert_eq!(cfg.recent_colors.len(), 10);
         assert_eq!(cfg.recent_colors[0], "#000005");
+    }
+
+    #[test]
+    fn extra_capture_hotkeys_deduplicate_and_exclude_primary() {
+        let out = normalize_extra_capture_hotkeys(
+            "",
+            vec![
+                "f1".into(),
+                "printscreen".into(),
+                "Ctrl+Alt+A".into(),
+                "alt+ctrl+a".into(),
+                "A".into(),
+                "F4".into(),
+                "F5".into(),
+                "F6".into(),
+                "F7".into(),
+            ],
+        );
+        assert_eq!(out, vec!["PrintScreen", "Ctrl+Alt+A", "F4", "F5", "F6"]);
+    }
+
+    #[test]
+    fn migrate_data_dir_moves_config_and_rewrites_history_index() {
+        let base = std::env::temp_dir().join(format!(
+            "rustpin_migrate_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        fs::create_dir_all(old_dir.join("history")).unwrap();
+        fs::write(old_dir.join("config.toml"), "auto_save = true\n").unwrap();
+        fs::write(old_dir.join("error.log"), "warn\n").unwrap();
+        let shot_src = old_dir.join("history").join("shot_1.png");
+        fs::write(&shot_src, b"pngdata").unwrap();
+        fs::write(
+            old_dir.join("history").join("index.tsv"),
+            format!("1\t100\t10\t10\t复制\t{}\n", shot_src.display()),
+        )
+        .unwrap();
+
+        let used_existing = migrate_data_dir_files(&old_dir, &new_dir).unwrap();
+        assert!(!used_existing);
+        assert!(new_dir.join("config.toml").is_file());
+        assert!(new_dir.join("error.log").is_file());
+        assert!(new_dir.join("history").join("shot_1.png").is_file());
+        let idx = fs::read_to_string(new_dir.join("history").join("index.tsv")).unwrap();
+        assert!(idx.contains(
+            &new_dir
+                .join("history")
+                .join("shot_1.png")
+                .to_string_lossy()
+                .to_string()
+        ));
+        assert!(!old_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

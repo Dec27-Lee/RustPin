@@ -17,8 +17,8 @@ use std::sync::mpsc::{self, Receiver};
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
-    format_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog, write_text_to_clipboard,
-    PlatformError,
+    format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
+    write_text_to_clipboard, PlatformError, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::canvas::COLOR_PALETTE;
-use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig};
+use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
     mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle, ButtonVariant, CursorKind,
@@ -138,10 +138,10 @@ pub(super) const ANNO_THICKNESS_OPTIONS: [(u32, &str); 5] = [
 
 pub(super) const ANNO_TEXT_SIZE_OPTIONS: [(u32, &str); 5] = [
     (16, "16 px"),
-    (22, "22 px（推荐）"),
-    (28, "28 px"),
+    (22, "22 px"),
     (36, "36 px"),
-    (48, "48 px"),
+    (50, "50 px（默认）"),
+    (64, "64 px"),
 ];
 
 pub(super) const ANNO_CORNER_RADIUS_OPTIONS: [(u32, &str); 4] = [
@@ -248,6 +248,7 @@ pub(super) enum InputId {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveHotkeys {
     pub capture: String,
+    pub capture_extra: Vec<Option<String>>,
     pub pin: Option<String>,
     pub toggle_pins: Option<String>,
 }
@@ -255,6 +256,8 @@ pub struct ActiveHotkeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HotkeyTarget {
     Capture,
+    CaptureExtra(usize),
+    NewCaptureExtra,
     Pin,
     TogglePins,
 }
@@ -275,9 +278,13 @@ pub(super) enum ControlId {
     Input(InputId),
     BrowseFolder(InputId),
     BrowseFile(InputId),
+    BrowseDataDir,
+    ResetDataDir,
     ToggleAiKeyVisibility,
     RecordHotkey(HotkeyTarget),
     ResetHotkey(HotkeyTarget),
+    AddCaptureHotkey,
+    RemoveCaptureHotkey(usize),
     RecentColor(usize),
     ClearRecentColors,
     ResetPalette,
@@ -322,6 +329,10 @@ enum ModalDialogAction {
         filter: &'static str,
         initial: Option<PathBuf>,
     },
+    BrowseDataDir {
+        initial: Option<PathBuf>,
+    },
+    ResetDataDir,
     ExportConfig {
         redacted: bool,
         toml: String,
@@ -1327,7 +1338,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         apply_edit_text(st, prev_inp);
                         hide_edit = Some(st.inline_edit);
                     }
-                    if !matches!(hit.map(|h| h.id), Some(ControlId::RecordHotkey(_))) {
+                    if !matches!(
+                        hit.map(|h| h.id),
+                        Some(ControlId::RecordHotkey(_) | ControlId::AddCaptureHotkey)
+                    ) {
                         st.recording_hotkey = None;
                     }
                     if !matches!(hit.map(|h| h.id), Some(ControlId::ResetDefaults)) {
@@ -1531,17 +1545,72 @@ unsafe extern "system" fn settings_wnd_proc(
                                 );
                             }
                         }
+                        Some((ControlId::AddCaptureHotkey, _)) => {
+                            st.open_dropdown = None;
+                            if st.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra) {
+                                st.recording_hotkey = None;
+                                st.saved_notice = None;
+                            } else if st.config.hotkey_capture_extra.len()
+                                < MAX_EXTRA_CAPTURE_HOTKEYS
+                            {
+                                st.recording_hotkey = Some(HotkeyTarget::NewCaptureExtra);
+                                set_notice(
+                                    st,
+                                    NoticeKind::Success,
+                                    "请按下要添加的全局截图快捷键（Esc 取消）",
+                                    false,
+                                );
+                            }
+                        }
+                        Some((ControlId::RemoveCaptureHotkey(idx), _)) => {
+                            st.open_dropdown = None;
+                            st.recording_hotkey = None;
+                            if idx < st.config.hotkey_capture_extra.len() {
+                                st.config.hotkey_capture_extra.remove(idx);
+                                persist_config(st, "已移除附加截图快捷键", false);
+                            }
+                        }
                         Some((ControlId::ResetHotkey(target), _)) => {
                             st.open_dropdown = None;
                             st.recording_hotkey = None;
-                            let slot = match target {
-                                HotkeyTarget::Capture => &mut st.config.hotkey_capture,
-                                HotkeyTarget::Pin => &mut st.config.hotkey_pin,
-                                HotkeyTarget::TogglePins => &mut st.config.hotkey_toggle_pins,
-                            };
-                            if !slot.is_empty() {
-                                slot.clear();
-                                persist_config(st, "已恢复默认快捷键", false);
+                            match target {
+                                HotkeyTarget::Capture => {
+                                    if !st.config.hotkey_capture.is_empty() {
+                                        st.config.hotkey_capture.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::Pin => {
+                                    if !st.config.hotkey_pin.is_empty() {
+                                        st.config.hotkey_pin.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::TogglePins => {
+                                    if !st.config.hotkey_toggle_pins.is_empty() {
+                                        st.config.hotkey_toggle_pins.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::CaptureExtra(idx) => {
+                                    if idx < st.config.hotkey_capture_extra.len() {
+                                        st.config.hotkey_capture_extra.remove(idx);
+                                        persist_config(st, "已移除附加截图快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::NewCaptureExtra => {}
+                            }
+                        }
+                        Some((ControlId::BrowseDataDir, _)) => {
+                            st.open_dropdown = None;
+                            modal_action = Some(ModalDialogAction::BrowseDataDir {
+                                initial: Some(AppConfig::app_data_dir()),
+                            });
+                        }
+                        Some((ControlId::ResetDataDir, _)) => {
+                            st.open_dropdown = None;
+                            if AppConfig::is_custom_data_dir() {
+                                modal_action = Some(ModalDialogAction::ResetDataDir);
                             }
                         }
                         Some((ControlId::RecentColor(idx), _)) => {
@@ -1700,15 +1769,38 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.recording_hotkey = None;
                             st.saved_notice = None;
                         } else if let Some(formatted) = format_hotkey(ctrl, alt, shift, vk) {
-                            match target {
-                                HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
-                                HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
-                                HotkeyTarget::TogglePins => {
-                                    st.config.hotkey_toggle_pins = formatted
+                            if is_hotkey_taken(&st.config, &formatted, target) {
+                                set_notice(
+                                    st,
+                                    NoticeKind::Warning,
+                                    format!("{formatted} 已被其他全局快捷键使用，请换一个组合"),
+                                    true,
+                                );
+                            } else {
+                                match target {
+                                    HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
+                                    HotkeyTarget::CaptureExtra(idx) => {
+                                        if let Some(slot) =
+                                            st.config.hotkey_capture_extra.get_mut(idx)
+                                        {
+                                            *slot = formatted;
+                                        }
+                                    }
+                                    HotkeyTarget::NewCaptureExtra => {
+                                        if st.config.hotkey_capture_extra.len()
+                                            < MAX_EXTRA_CAPTURE_HOTKEYS
+                                        {
+                                            st.config.hotkey_capture_extra.push(formatted);
+                                        }
+                                    }
+                                    HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
+                                    HotkeyTarget::TogglePins => {
+                                        st.config.hotkey_toggle_pins = formatted
+                                    }
                                 }
+                                st.recording_hotkey = None;
+                                persist_config(st, "全局快捷键已生效", false);
                             }
-                            st.recording_hotkey = None;
-                            persist_config(st, "全局快捷键已生效", false);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                     } else if vk == VK_ESCAPE.0 {
@@ -1986,6 +2078,19 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
                 }
             });
         }
+        ModalDialogAction::BrowseDataDir { initial } => {
+            let Some(chosen) = pick_folder_dialog(
+                hwnd,
+                "选择程序配置与数据目录（存放配置、截图历史与日志）",
+                initial.as_deref(),
+            ) else {
+                return;
+            };
+            switch_data_dir(hwnd, Some(chosen.as_path()));
+        }
+        ModalDialogAction::ResetDataDir => {
+            switch_data_dir(hwnd, None);
+        }
         ModalDialogAction::ExportConfig { redacted, toml } => {
             let default_name = if redacted {
                 "RustPin_config_safe.toml"
@@ -2058,6 +2163,97 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             });
         }
     }
+}
+
+fn canonical_hotkey_label(spec: &str, default_spec: &str) -> String {
+    let trimmed = spec.trim();
+    let effective = if trimmed.is_empty() {
+        default_spec
+    } else {
+        trimmed
+    };
+    parse_hotkey(effective)
+        .map(|p| p.label)
+        .unwrap_or_else(|| effective.to_string())
+}
+
+fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> bool {
+    if exclude != HotkeyTarget::Capture
+        && canonical_hotkey_label(&cfg.hotkey_capture, DEFAULT_CAPTURE_HOTKEY)
+            .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
+    for (idx, extra) in cfg.hotkey_capture_extra.iter().enumerate() {
+        if exclude != HotkeyTarget::CaptureExtra(idx) && extra.eq_ignore_ascii_case(candidate) {
+            return true;
+        }
+    }
+    if exclude != HotkeyTarget::Pin
+        && canonical_hotkey_label(&cfg.hotkey_pin, "F3").eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
+    if exclude != HotkeyTarget::TogglePins
+        && canonical_hotkey_label(&cfg.hotkey_toggle_pins, "Shift+F3")
+            .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
+    false
+}
+
+fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
+    let current = SETTINGS_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.config.clone()));
+    let Some(current) = current else {
+        return;
+    };
+    let result = AppConfig::change_data_dir(&current, target);
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            match result {
+                Ok(DataDirSwitchOutcome::Unchanged) => {
+                    set_notice(st, NoticeKind::Success, "当前已使用该配置目录", true);
+                }
+                Ok(DataDirSwitchOutcome::Migrated(loaded)) => {
+                    st.config = loaded;
+                    let (active, warn_msg) = (st.on_saved)(st.config.clone());
+                    st.active_hotkeys = active;
+                    if let Some(w) = warn_msg {
+                        set_notice(st, NoticeKind::Warning, w, true);
+                    } else {
+                        set_notice(
+                            st,
+                            NoticeKind::Success,
+                            "已迁移配置、截图历史与日志到新目录",
+                            true,
+                        );
+                    }
+                }
+                Ok(DataDirSwitchOutcome::SwitchedExisting(loaded)) => {
+                    st.config = loaded;
+                    let (active, warn_msg) = (st.on_saved)(st.config.clone());
+                    st.active_hotkeys = active;
+                    if let Some(w) = warn_msg {
+                        set_notice(st, NoticeKind::Warning, w, true);
+                    } else {
+                        set_notice(
+                            st,
+                            NoticeKind::Success,
+                            "已切换至目标目录中的已有配置",
+                            true,
+                        );
+                    }
+                }
+                Err(err) => {
+                    set_notice(st, NoticeKind::Warning, err, true);
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    });
 }
 
 fn read_edit_text(hwnd: HWND) -> String {

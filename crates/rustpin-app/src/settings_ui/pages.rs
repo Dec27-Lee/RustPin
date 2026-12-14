@@ -11,6 +11,7 @@
 
 use rustpin_core::PhysicalRect;
 use rustpin_ocr::create_engine;
+use rustpin_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{AnnotationPrefs, AppConfig};
@@ -73,7 +74,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     let ix = ctx.inner_x();
 
     // 第一分区：系统常规
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 3;
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -105,17 +106,70 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     ry += pt.row_h;
 
-    let btn_w = (144.0 * s).round() as i32;
-    let btn_rect = PhysicalRect::new(
-        ix,
-        ry + (pt.row_h - pt.btn_h) / 2,
-        btn_w as u32,
-        pt.btn_h as u32,
+    let lbl_w = (128.0 * s).round() as i32;
+    let browse_w = (70.0 * s).round() as i32;
+    let open_w = (62.0 * s).round() as i32;
+    let reset_dir_w = (82.0 * s).round() as i32;
+    let gap = (8.0 * s).round() as i32;
+    let is_custom_dir = AppConfig::is_custom_data_dir();
+    let dir_box_w = (ctx.inner_w() - lbl_w - browse_w - open_w - reset_dir_w - gap * 3).max(96);
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: ry,
+        width: lbl_w,
+        height: pt.row_h,
+        text: "配置与数据目录".into(),
+        style: TextStyle::UiBody,
+        align: TextAlign::Left,
+        color: TOOLBAR_ICON,
+    });
+    let dir_box = PhysicalRect::new(
+        ix + lbl_w,
+        ry + (pt.row_h - pt.dropdown_h) / 2,
+        dir_box_w as u32,
+        pt.dropdown_h as u32,
+    );
+    draw_modern_input(
+        ctx.surface,
+        dir_box,
+        &AppConfig::app_data_dir().to_string_lossy(),
+        false,
+        false,
+        pt,
+        ctx.texts,
+    );
+    let browse_rc = PhysicalRect::new(
+        dir_box.right() + gap,
+        dir_box.y,
+        browse_w as u32,
+        pt.dropdown_h as u32,
     );
     draw_modern_button(
         ctx.surface,
-        btn_rect,
-        "打开配置目录",
+        browse_rc,
+        "更改...",
+        ButtonStyle {
+            variant: ButtonVariant::Secondary,
+            hovered: ctx.hovered == Some(ControlId::BrowseDataDir),
+            disabled: false,
+        },
+        pt,
+        ctx.texts,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::BrowseDataDir,
+        rect: browse_rc,
+    });
+    let open_rc = PhysicalRect::new(
+        browse_rc.right() + gap,
+        dir_box.y,
+        open_w as u32,
+        pt.dropdown_h as u32,
+    );
+    draw_modern_button(
+        ctx.surface,
+        open_rc,
+        "打开",
         ButtonStyle {
             variant: ButtonVariant::Primary,
             hovered: ctx.hovered == Some(ControlId::OpenConfigDir),
@@ -126,22 +180,41 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     ctx.hits.push(HitItem {
         id: ControlId::OpenConfigDir,
-        rect: btn_rect,
+        rect: open_rc,
     });
-    ctx.texts.push(TextRun {
-        x: btn_rect.right() + (14.0 * s).round() as i32,
-        y: ry,
-        width: (ctx.content_x + ctx.content_w
-            - pt.card_pad_x
-            - btn_rect.right()
-            - (16.0 * s).round() as i32)
-            .max(80),
-        height: pt.row_h,
-        text: AppConfig::config_path().to_string_lossy().into_owned(),
-        style: TextStyle::UiCaption,
-        align: TextAlign::LeftEllipsis,
-        color: TEXT_HINT,
-    });
+    let reset_dir_rc = PhysicalRect::new(
+        open_rc.right() + gap,
+        dir_box.y,
+        reset_dir_w as u32,
+        pt.dropdown_h as u32,
+    );
+    draw_modern_button(
+        ctx.surface,
+        reset_dir_rc,
+        "恢复默认",
+        ButtonStyle {
+            variant: ButtonVariant::Secondary,
+            hovered: ctx.hovered == Some(ControlId::ResetDataDir),
+            disabled: !is_custom_dir,
+        },
+        pt,
+        ctx.texts,
+    );
+    if is_custom_dir {
+        ctx.hits.push(HitItem {
+            id: ControlId::ResetDataDir,
+            rect: reset_dir_rc,
+        });
+    }
+    ctx.draw_row_divider(ry, pt.row_h);
+    ry += pt.row_h;
+
+    ctx.info_row(
+        ry,
+        "数据目录内容",
+        "统一存放 config.toml、截图历史（history/）与错误日志（error.log），更改时自动迁移",
+        false,
+    );
     cy += card1_h + (24.0 * s).round() as i32;
 
     // 第二分区：剪贴板与工作流
@@ -1246,53 +1319,89 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     });
     cy += (34.0 * s).round() as i32;
 
-    let hk_rows: [(HotkeyTarget, &str, String, bool); 3] = [
-        (
-            HotkeyTarget::Capture,
-            "全局唤起截图",
-            if cfg.hotkey_capture.is_empty() {
-                format!("默认 ({})", view.active_hotkeys.capture)
-            } else {
-                view.active_hotkeys.capture.clone()
-            },
-            !cfg.hotkey_capture.is_empty(),
-        ),
-        (
-            HotkeyTarget::Pin,
-            "剪贴板一键贴图",
-            if cfg.hotkey_pin.is_empty() {
-                format!(
-                    "默认 ({})",
-                    view.active_hotkeys.pin.as_deref().unwrap_or("未绑定")
-                )
-            } else {
-                view.active_hotkeys
-                    .pin
-                    .clone()
-                    .unwrap_or_else(|| cfg.hotkey_pin.clone())
-            },
-            !cfg.hotkey_pin.is_empty(),
-        ),
-        (
-            HotkeyTarget::TogglePins,
-            "隐藏 / 显示全部贴图",
-            if cfg.hotkey_toggle_pins.is_empty() {
-                format!(
-                    "默认 ({})",
-                    view.active_hotkeys
-                        .toggle_pins
-                        .as_deref()
-                        .unwrap_or("未绑定")
-                )
-            } else {
+    enum ShortcutRowKind {
+        Hotkey {
+            target: HotkeyTarget,
+            label: String,
+            display: String,
+            action_id: ControlId,
+            action_label: &'static str,
+            action_enabled: bool,
+        },
+        AddExtra,
+    }
+
+    let mut hk_rows = Vec::with_capacity(4 + cfg.hotkey_capture_extra.len());
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::Capture,
+        label: "全局唤起截图（主）".into(),
+        display: if cfg.hotkey_capture.is_empty() {
+            format!("默认 ({})", view.active_hotkeys.capture)
+        } else {
+            view.active_hotkeys.capture.clone()
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::Capture),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_capture.is_empty(),
+    });
+    for (i, spec) in cfg.hotkey_capture_extra.iter().enumerate() {
+        let display = match view.active_hotkeys.capture_extra.get(i) {
+            Some(Some(bound)) => bound.clone(),
+            _ => format!("{spec} (被占用)"),
+        };
+        hk_rows.push(ShortcutRowKind::Hotkey {
+            target: HotkeyTarget::CaptureExtra(i),
+            label: format!("附加截图快捷键 {}", i + 1),
+            display,
+            action_id: ControlId::RemoveCaptureHotkey(i),
+            action_label: "删除",
+            action_enabled: true,
+        });
+    }
+    if cfg.hotkey_capture_extra.len() < MAX_EXTRA_CAPTURE_HOTKEYS
+        || view.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra)
+    {
+        hk_rows.push(ShortcutRowKind::AddExtra);
+    }
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::Pin,
+        label: "剪贴板一键贴图".into(),
+        display: if cfg.hotkey_pin.is_empty() {
+            format!(
+                "默认 ({})",
+                view.active_hotkeys.pin.as_deref().unwrap_or("未绑定")
+            )
+        } else {
+            view.active_hotkeys
+                .pin
+                .clone()
+                .unwrap_or_else(|| cfg.hotkey_pin.clone())
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::Pin),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_pin.is_empty(),
+    });
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::TogglePins,
+        label: "隐藏 / 显示全部贴图".into(),
+        display: if cfg.hotkey_toggle_pins.is_empty() {
+            format!(
+                "默认 ({})",
                 view.active_hotkeys
                     .toggle_pins
-                    .clone()
-                    .unwrap_or_else(|| cfg.hotkey_toggle_pins.clone())
-            },
-            !cfg.hotkey_toggle_pins.is_empty(),
-        ),
-    ];
+                    .as_deref()
+                    .unwrap_or("未绑定")
+            )
+        } else {
+            view.active_hotkeys
+                .toggle_pins
+                .clone()
+                .unwrap_or_else(|| cfg.hotkey_toggle_pins.clone())
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::TogglePins),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_toggle_pins.is_empty(),
+    });
 
     let hk_card_h = pt.card_pad_y * 2 + pt.row_h * hk_rows.len() as i32;
     draw_panel_card(
@@ -1305,7 +1414,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     let rec_w = (210.0 * s).round() as i32;
     let gap = (10.0 * s).round() as i32;
 
-    for (idx, (target, label, display, has_custom)) in hk_rows.iter().enumerate() {
+    for (idx, row) in hk_rows.iter().enumerate() {
         let reset_rc = PhysicalRect::new(
             ctx.content_x + ctx.content_w - pt.card_pad_x - reset_w,
             hky + (pt.row_h - pt.btn_h) / 2,
@@ -1318,60 +1427,120 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             rec_w as u32,
             pt.btn_h as u32,
         );
-        ctx.texts.push(TextRun {
-            x: ix,
-            y: hky,
-            width: (rec_rc.x - ix - gap).max(100),
-            height: pt.row_h,
-            text: (*label).into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::Left,
-            color: TOOLBAR_ICON,
-        });
+        match row {
+            ShortcutRowKind::Hotkey {
+                target,
+                label,
+                display,
+                action_id,
+                action_label,
+                action_enabled,
+            } => {
+                ctx.texts.push(TextRun {
+                    x: ix,
+                    y: hky,
+                    width: (rec_rc.x - ix - gap).max(100),
+                    height: pt.row_h,
+                    text: label.clone(),
+                    style: TextStyle::UiBody,
+                    align: TextAlign::Left,
+                    color: TOOLBAR_ICON,
+                });
 
-        let is_recording = view.recording_hotkey == Some(*target);
-        let rec_text = if is_recording {
-            "请按下新快捷键 (Esc 取消)"
-        } else {
-            display.as_str()
-        };
-        draw_modern_button(
-            ctx.surface,
-            rec_rc,
-            rec_text,
-            ButtonStyle {
-                variant: if is_recording {
-                    ButtonVariant::Primary
+                let is_recording = view.recording_hotkey == Some(*target);
+                let rec_text = if is_recording {
+                    "请按下新快捷键 (Esc 取消)"
                 } else {
-                    ButtonVariant::Secondary
-                },
-                hovered: ctx.hovered == Some(ControlId::RecordHotkey(*target)),
-                disabled: false,
-            },
-            pt,
-            ctx.texts,
-        );
-        ctx.hits.push(HitItem {
-            id: ControlId::RecordHotkey(*target),
-            rect: rec_rc,
-        });
+                    display.as_str()
+                };
+                draw_modern_button(
+                    ctx.surface,
+                    rec_rc,
+                    rec_text,
+                    ButtonStyle {
+                        variant: if is_recording {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        hovered: ctx.hovered == Some(ControlId::RecordHotkey(*target)),
+                        disabled: false,
+                    },
+                    pt,
+                    ctx.texts,
+                );
+                ctx.hits.push(HitItem {
+                    id: ControlId::RecordHotkey(*target),
+                    rect: rec_rc,
+                });
 
-        draw_modern_button(
-            ctx.surface,
-            reset_rc,
-            "默认",
-            ButtonStyle {
-                variant: ButtonVariant::Secondary,
-                hovered: ctx.hovered == Some(ControlId::ResetHotkey(*target)),
-                disabled: !*has_custom,
-            },
-            pt,
-            ctx.texts,
-        );
-        ctx.hits.push(HitItem {
-            id: ControlId::ResetHotkey(*target),
-            rect: reset_rc,
-        });
+                draw_modern_button(
+                    ctx.surface,
+                    reset_rc,
+                    action_label,
+                    ButtonStyle {
+                        variant: ButtonVariant::Secondary,
+                        hovered: ctx.hovered == Some(*action_id),
+                        disabled: !*action_enabled,
+                    },
+                    pt,
+                    ctx.texts,
+                );
+                if *action_enabled {
+                    ctx.hits.push(HitItem {
+                        id: *action_id,
+                        rect: reset_rc,
+                    });
+                }
+            }
+            ShortcutRowKind::AddExtra => {
+                ctx.texts.push(TextRun {
+                    x: ix,
+                    y: hky,
+                    width: (rec_rc.x - ix - gap).max(100),
+                    height: pt.row_h,
+                    text: format!(
+                        "添加自定义截图快捷键（最多 {} 个附加）",
+                        MAX_EXTRA_CAPTURE_HOTKEYS
+                    ),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Left,
+                    color: TEXT_HINT,
+                });
+                let is_recording = view.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra);
+                let add_label = if is_recording {
+                    "请按下新快捷键 (Esc 取消)"
+                } else {
+                    "+ 添加截图快捷键"
+                };
+                let add_rc = PhysicalRect::new(
+                    rec_rc.x,
+                    rec_rc.y,
+                    (reset_rc.right() - rec_rc.x) as u32,
+                    pt.btn_h as u32,
+                );
+                draw_modern_button(
+                    ctx.surface,
+                    add_rc,
+                    add_label,
+                    ButtonStyle {
+                        variant: if is_recording {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        hovered: ctx.hovered == Some(ControlId::AddCaptureHotkey),
+                        disabled: false,
+                    },
+                    pt,
+                    ctx.texts,
+                );
+                ctx.hits.push(HitItem {
+                    id: ControlId::AddCaptureHotkey,
+                    rect: add_rc,
+                });
+            }
+        }
 
         if idx + 1 < hk_rows.len() {
             ctx.draw_row_divider(hky, pt.row_h);

@@ -173,6 +173,7 @@ struct DwriteEngine {
     brush: ID2D1SolidColorBrush,
     measure_formats: HashMap<(TextStyle, u16), IDWriteTextFormat>,
     width_cache: HashMap<(TextStyle, u16, String), f32>,
+    caret_offset_cache: HashMap<(i32, bool, bool), (i32, i32)>,
 }
 
 impl DwriteEngine {
@@ -223,6 +224,7 @@ impl DwriteEngine {
                 brush,
                 measure_formats: HashMap::with_capacity(24),
                 width_cache: HashMap::with_capacity(256),
+                caret_offset_cache: HashMap::with_capacity(16),
             })
         }
     }
@@ -395,13 +397,10 @@ pub fn rasterize_text_mask(
             font_px.max(10) as f32,
             weight,
             italic,
-            if centered {
-                TextAlign::Center
-            } else {
-                TextAlign::Left
-            },
+            TextAlign::Left,
             false,
         )?;
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let layout = eng
             .dwrite
             .CreateTextLayout(&wide, &fmt, 4096.0, 1024.0)
@@ -410,9 +409,10 @@ pub fn rasterize_text_mask(
         layout.GetMetrics(&mut metrics).ok()?;
         let overhang = layout.GetOverhangMetrics().unwrap_or_default();
 
-        let pad_left = (-overhang.left).max(0.0).ceil() as i32 + 2;
-        let pad_top = (-overhang.top).max(0.0).ceil() as i32 + 2;
-        let pad_right = overhang.right.max(0.0).ceil() as i32 + 3;
+        let pad_left = overhang.left.max(0.0).ceil() as i32 + 2;
+        let pad_top = overhang.top.max(0.0).ceil() as i32 + 2;
+        let pad_right =
+            overhang.right.max(0.0).ceil() as i32 + if italic { (font_px / 4).max(4) } else { 3 };
         let pad_bottom = overhang.bottom.max(0.0).ceil() as i32 + 2;
 
         let text_w = metrics
@@ -470,7 +470,11 @@ pub fn rasterize_text_mask(
                 } else {
                     pad_left as f32 - metrics.left
                 };
-                let draw_y = ((h - text_h) as f32 * 0.5) - metrics.top;
+                let draw_y = if centered {
+                    ((h - text_h) as f32 * 0.5) - metrics.top
+                } else {
+                    pad_top as f32 - metrics.top
+                };
                 eng.dc_rt.DrawTextLayout(
                     D2D_POINT_2F {
                         x: draw_x,
@@ -500,6 +504,51 @@ pub fn rasterize_text_mask(
         result
     })
     .flatten()
+}
+
+/// 测量单行文本输入光标 `|` 视觉中心相对 `rasterize_text_mask` 掩码左上角的像素偏移 `(cx, cy)`，
+/// 使鼠标 `IDC_IBEAM` 热点与画布内文字输入光标 `|` 精准对齐，避免纵向偏移。
+pub fn measure_text_caret_offset(font_px: i32, bold: bool, italic: bool) -> (i32, i32) {
+    let px = font_px.max(10);
+    if let Some(Some(cached)) =
+        with_dwrite(|eng| eng.caret_offset_cache.get(&(px, bold, italic)).copied())
+    {
+        return cached;
+    }
+    let offset = if let Some((mask, mw, mh)) = rasterize_text_mask("|", px, bold, italic, false) {
+        let mut min_x = mw;
+        let mut max_x = 0usize;
+        let mut min_y = mh;
+        let mut max_y = 0usize;
+        for y in 0..mh {
+            let row = y * mw;
+            for x in 0..mw {
+                if mask[row + x] > 16 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if min_x <= max_x && min_y <= max_y {
+            (
+                ((min_x + max_x) as f32 * 0.5).round() as i32,
+                ((min_y + max_y) as f32 * 0.5).round() as i32,
+            )
+        } else {
+            (2, (mh as f32 * 0.5).round() as i32)
+        }
+    } else {
+        (2, (px as f32 * 0.68).round() as i32)
+    };
+    let _ = with_dwrite(|eng| {
+        if eng.caret_offset_cache.len() >= 64 {
+            eng.caret_offset_cache.clear();
+        }
+        eng.caret_offset_cache.insert((px, bold, italic), offset);
+    });
+    offset
 }
 
 /// 使用 DirectWrite 测量多行自动换行卡片文本的精确边界尺寸（供文本/颜色贴图卡片使用）。
@@ -971,5 +1020,15 @@ mod tests {
         assert!(mw > 80 && mh > 20);
         assert!(mask.iter().any(|&a| a > 200));
         assert!(mask.iter().any(|&a| a > 0 && a < 200));
+
+        let (cx, cy) = measure_text_caret_offset(22, true, false);
+        assert!(
+            (1..=16).contains(&cx),
+            "caret x offset should be near left pad: {cx}"
+        );
+        assert!(
+            (10..=26).contains(&cy),
+            "caret y offset should be near glyph vertical middle: {cy}"
+        );
     }
 }

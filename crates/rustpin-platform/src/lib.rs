@@ -15,8 +15,9 @@ pub use clipboard::{
 pub use dpi::enable_per_monitor_v2;
 pub use error::PlatformError;
 pub use hotkey::{
-    format_hotkey, parse_hotkey, HotKeyRegistration, ParsedHotKey, HOTKEY_CAPTURE_ID,
-    HOTKEY_PIN_ID, HOTKEY_TOGGLE_PINS_ID,
+    format_hotkey, is_capture_hotkey_id, parse_hotkey, HotKeyRegistration, ParsedHotKey,
+    DEFAULT_CAPTURE_HOTKEY, HOTKEY_CAPTURE_EXTRA_BASE_ID, HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID,
+    HOTKEY_TOGGLE_PINS_ID, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 pub use instance::SingleInstance;
 pub use memory::trim_working_set;

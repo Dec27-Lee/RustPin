@@ -81,6 +81,23 @@ pub fn is_open() -> bool {
     HISTORY_WIN.with(|slot| slot.borrow().is_some())
 }
 
+/// 数据目录迁移或切换后，若历史窗口当前已打开则重新绑定至新目录并刷新视图。
+pub fn refresh_if_open() {
+    let hwnd_opt = HISTORY_WIN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        st.store = HistoryStore::open_default();
+        reload_store_and_thumbs(st);
+        st.toast = None;
+        Some(st.hwnd)
+    });
+    if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
 fn build_thumbnail(frame: &CapturedFrame, max_w: usize, max_h: usize) -> ThumbImage {
     let sw = frame.width() as usize;
     let sh = frame.height() as usize;
