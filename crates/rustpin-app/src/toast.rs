@@ -15,11 +15,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, KillTimer, RegisterClassW,
-    SetTimer, ShowWindow, SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, KillTimer, PostMessageW,
+    RegisterClassW, SetTimer, ShowWindow, SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -39,6 +40,19 @@ const TIMER_DISMISS: usize = 1;
 const DISMISS_MS: u32 = 4500;
 static REGISTER_TOAST: Once = Once::new();
 
+#[derive(Clone)]
+enum ToastAction {
+    None,
+    RevealFile(PathBuf),
+    PostMessage { hwnd: isize, msg: u32 },
+}
+
+impl ToastAction {
+    fn is_clickable(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 struct ToastState {
     hwnd: HWND,
     width: i32,
@@ -46,7 +60,7 @@ struct ToastState {
     scale: f32,
     title: String,
     subtitle: String,
-    reveal_path: Option<PathBuf>,
+    action: ToastAction,
     fonts: FontSet,
     bgra: Vec<u8>,
     hovered: bool,
@@ -70,6 +84,27 @@ pub fn close_toast() {
 
 /// 在主屏右下角弹出非阻塞通知卡片；若提供 `reveal_path`，点击卡片可在资源管理器中选中文件。
 pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>) {
+    let action = match reveal_path {
+        Some(p) => ToastAction::RevealFile(p),
+        None => ToastAction::None,
+    };
+    show_toast_with_action(title, subtitle, action, DISMISS_MS);
+}
+
+/// 在主屏右下角弹出可点击触发主控制器消息的提示卡片（例如发现新版本，点击直达设置更新页）。
+pub fn show_action_toast(title: String, subtitle: String, target_hwnd: HWND, msg: u32) {
+    show_toast_with_action(
+        title,
+        subtitle,
+        ToastAction::PostMessage {
+            hwnd: target_hwnd.0 as isize,
+            msg,
+        },
+        6500,
+    );
+}
+
+fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, dismiss_ms: u32) {
     close_toast();
 
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
@@ -125,7 +160,7 @@ pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>)
         scale,
         title,
         subtitle,
-        reveal_path,
+        action,
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
         hovered: false,
@@ -136,7 +171,7 @@ pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>)
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
-        SetTimer(hwnd, TIMER_DISMISS, DISMISS_MS, None);
+        SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
     }
 }
 
@@ -175,7 +210,8 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let s = st.scale;
     let radius = 11.0 * s;
     let full = PhysicalRect::new(0, 0, w as u32, h as u32);
-    let border_color = if st.hovered && st.reveal_path.is_some() {
+    let clickable = st.action.is_clickable();
+    let border_color = if st.hovered && clickable {
         ACCENT
     } else {
         TOOLBAR_BORDER
@@ -190,8 +226,33 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
         let badge_d = 32.0 * s;
         let bx = 14.0 * s + badge_d * 0.5;
         let by = h as f32 * 0.5;
-        surface.fill_circle(bx, by, badge_d * 0.5, SUCCESS_SOFT);
-        draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
+        match st.action {
+            ToastAction::PostMessage { .. } => {
+                // 新版本提醒：浅蓝底圆 + 向上升级箭头 + 右上小红点
+                surface.fill_circle(
+                    bx,
+                    by,
+                    badge_d * 0.5,
+                    rustpin_core::Rgba::new(0xE8, 0xF3, 0xFF, 0xFF),
+                );
+                let aw = 1.8 * s;
+                let top_y = by - 6.0 * s;
+                let bot_y = by + 6.0 * s;
+                surface.draw_line_aa(bx, bot_y, bx, top_y, aw, ACCENT);
+                surface.draw_line_aa(bx, top_y, bx - 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
+                surface.draw_line_aa(bx, top_y, bx + 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
+                surface.fill_circle(
+                    bx + badge_d * 0.34,
+                    by - badge_d * 0.34,
+                    4.2 * s,
+                    rustpin_core::Rgba::new(0xEF, 0x44, 0x44, 0xFF),
+                );
+            }
+            _ => {
+                surface.fill_circle(bx, by, badge_d * 0.5, SUCCESS_SOFT);
+                draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
+            }
+        }
     }
 
     let text_x = (56.0 * s).round() as i32;
@@ -201,7 +262,7 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let sub_y = (34.0 * s).round() as i32;
     let sub_h = (20.0 * s).round() as i32;
 
-    let sub_color = if st.hovered && st.reveal_path.is_some() {
+    let sub_color = if st.hovered && clickable {
         ACCENT
     } else {
         TEXT_MUTED
@@ -284,7 +345,7 @@ unsafe extern "system" fn toast_wnd_proc(
             let clickable = ACTIVE_TOAST.with(|slot| {
                 slot.borrow()
                     .as_ref()
-                    .is_some_and(|st| st.reveal_path.is_some())
+                    .is_some_and(|st| st.action.is_clickable())
             });
             if apply_cursor(if clickable {
                 CursorKind::Hand
@@ -296,11 +357,16 @@ unsafe extern "system" fn toast_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let path = ACTIVE_TOAST
-                .with(|slot| slot.borrow().as_ref().and_then(|st| st.reveal_path.clone()));
+            let action = ACTIVE_TOAST
+                .with(|slot| slot.borrow().as_ref().map(|st| st.action.clone()))
+                .unwrap_or(ToastAction::None);
             close_toast();
-            if let Some(p) = path {
-                reveal_in_explorer(&p);
+            match action {
+                ToastAction::RevealFile(p) => reveal_in_explorer(&p),
+                ToastAction::PostMessage { hwnd: target, msg } if target != 0 => {
+                    let _ = PostMessageW(HWND(target as *mut _), msg, WPARAM(0), LPARAM(0));
+                }
+                _ => {}
             }
             LRESULT(0)
         }

@@ -34,7 +34,7 @@ use rustpin_platform::{
     write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration, PlatformError,
     SingleInstance, TrayIcon, CMD_CAPTURE, CMD_EXIT, CMD_HISTORY, CMD_PIN_CLIPBOARD,
     CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS,
-    HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    CMD_UPDATE, HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -42,13 +42,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
-    TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TIMER_IDLE_MAINTENANCE: usize = 0x4101;
 const IDLE_MAINTENANCE_MS: u32 = 60_000;
+const TIMER_BG_UPDATE_CHECK: usize = 0x4102;
+const BG_UPDATE_CHECK_DELAY_MS: u32 = 6_000;
+const WM_BG_UPDATE_DONE: u32 = WM_USER + 140;
+const WM_OPEN_UPDATE_SETTINGS: u32 = WM_USER + 141;
 
 use crate::config::AppConfig;
 use crate::history::HistoryStore;
@@ -90,10 +94,19 @@ impl AppController {
             .as_ref()
             .map(|h| h.label())
             .unwrap_or("未绑定");
-        match self.pin_hotkey.as_ref().map(|h| h.label()) {
+        let base = match self.pin_hotkey.as_ref().map(|h| h.label()) {
             Some(p) => format!("RustPin ({cap} / {p})"),
             None => format!("RustPin ({cap})"),
+        };
+        match updater::cached_available_update() {
+            Some(info) => format!("{base} · 有新版本 {}", info.latest),
+            None => base,
         }
+    }
+
+    fn refresh_tray_tooltip(&self) {
+        let tooltip = self.build_tray_tooltip();
+        self.tray.update_tooltip(&tooltip);
     }
 
     /// 释放旧热键并按当前配置重新注册全局热键，返回冲突提示（如有）。
@@ -512,10 +525,12 @@ fn run_app() -> Result<(), PlatformError> {
     }));
     pin::set_controller_hwnd(hwnd);
     record_ui::set_controller_hwnd(hwnd);
+    settings_ui::set_controller_hwnd(hwnd);
     let controller_ptr = Box::into_raw(controller);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
         SetTimer(hwnd, TIMER_IDLE_MAINTENANCE, IDLE_MAINTENANCE_MS, None);
+        SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, BG_UPDATE_CHECK_DELAY_MS, None);
     }
     if !unsafe { &*controller_ptr }
         .borrow()
@@ -535,6 +550,7 @@ fn run_app() -> Result<(), PlatformError> {
         }
 
         let _ = KillTimer(hwnd, TIMER_IDLE_MAINTENANCE);
+        let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(controller_ptr));
@@ -599,6 +615,61 @@ unsafe extern "system" fn controller_wnd_proc(
             memory::periodic_idle_maintenance(has_overlay);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_BG_UPDATE_CHECK => {
+            let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
+            let source_key = controller.borrow().config.update_source.clone();
+            let pref = updater::UpdateSourcePref::from_key(&source_key);
+            let hwnd_raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let res = updater::check_latest_release(pref);
+                let payload = Box::into_raw(Box::new(res));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_BG_UPDATE_DONE,
+                    WPARAM(0),
+                    LPARAM(payload as isize),
+                );
+            });
+            LRESULT(0)
+        }
+        WM_BG_UPDATE_DONE => {
+            if lparam.0 != 0 {
+                let res = *Box::from_raw(lparam.0 as *mut updater::UpdateCheckResult);
+                updater::sync_cached_from_check_result(&res);
+                controller.borrow().refresh_tray_tooltip();
+                settings_ui::refresh_update_badge();
+                if let updater::UpdateCheckResult::UpdateAvailable { latest, source, .. } = res {
+                    info!(latest = %latest, source = source.label(), "background update available");
+                    toast::show_action_toast(
+                        format!("RustPin 有新版本 {latest}"),
+                        format!("来自 {} · 点击打开设置一键更新", source.label()),
+                        hwnd,
+                        WM_OPEN_UPDATE_SETTINGS,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        settings_ui::WM_UPDATE_STATE_CHANGED => {
+            controller.borrow().refresh_tray_tooltip();
+            LRESULT(0)
+        }
+        WM_OPEN_UPDATE_SETTINGS => {
+            let (current, active) = {
+                let c = controller.borrow();
+                (c.config.clone(), c.active_hotkeys())
+            };
+            let ctrl_addr = ptr as usize;
+            if let Err(err) =
+                settings_ui::open_settings_about(&current, active, false, move |next| {
+                    let c = &*(ctrl_addr as *const RefCell<AppController>);
+                    c.borrow_mut().apply_config(next)
+                })
+            {
+                error!("failed to open settings about tab: {err}");
+            }
+            LRESULT(0)
+        }
         WM_TRAY_ICON => {
             match lparam.0 as u32 {
                 WM_LBUTTONDBLCLK => controller.borrow_mut().start_capture(),
@@ -607,6 +678,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         let c = controller.borrow();
                         (c.active_hotkeys(), c.config.recent_colors.clone())
                     };
+                    let available_tag = updater::cached_available_update().map(|info| info.latest);
                     TrayIcon::show_context_menu(
                         hwnd,
                         &active.capture,
@@ -614,6 +686,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         active.toggle_pins.as_deref(),
                         crate::pin::are_pins_hidden(),
                         &colors,
+                        available_tag.as_deref(),
                     );
                 }
                 _ => {}
@@ -665,6 +738,21 @@ unsafe extern "system" fn controller_wnd_proc(
                         })
                     {
                         error!("failed to open settings window: {err}");
+                    }
+                }
+                CMD_UPDATE => {
+                    let (current, active) = {
+                        let c = controller.borrow();
+                        (c.config.clone(), c.active_hotkeys())
+                    };
+                    let ctrl_addr = ptr as usize;
+                    if let Err(err) =
+                        settings_ui::open_settings_about(&current, active, true, move |next| {
+                            let c = &*(ctrl_addr as *const RefCell<AppController>);
+                            c.borrow_mut().apply_config(next)
+                        })
+                    {
+                        error!("failed to open settings for update: {err}");
                     }
                 }
                 CMD_EXIT => PostQuitMessage(0),

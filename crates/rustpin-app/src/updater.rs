@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
@@ -37,6 +38,45 @@ const MIN_EXE_SIZE: u64 = 64 * 1024;
 const MAX_EXE_SIZE: u64 = 256 * 1024 * 1024;
 
 static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static CACHED_UPDATE: Mutex<Option<AvailableUpdate>> = Mutex::new(None);
+
+/// 已检测到但尚未安装的线上新版本信息（供托盘入口、桌面提示和设置“关于”红点共享）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub latest: String,
+    pub url: String,
+    pub source: UpdateSource,
+}
+
+pub fn cached_available_update() -> Option<AvailableUpdate> {
+    CACHED_UPDATE.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn set_cached_available_update(update: Option<AvailableUpdate>) {
+    if let Ok(mut guard) = CACHED_UPDATE.lock() {
+        *guard = update;
+    }
+}
+
+/// 根据一次更新检查结果同步全局新版本缓存；网络失败时保留已有缓存，避免误消红点。
+pub fn sync_cached_from_check_result(res: &UpdateCheckResult) {
+    match res {
+        UpdateCheckResult::UpdateAvailable {
+            latest,
+            url,
+            source,
+            ..
+        } => set_cached_available_update(Some(AvailableUpdate {
+            latest: latest.clone(),
+            url: url.clone(),
+            source: *source,
+        })),
+        UpdateCheckResult::UpToDate { .. } | UpdateCheckResult::NoReleasePublished { .. } => {
+            set_cached_available_update(None);
+        }
+        UpdateCheckResult::Failed(_) => {}
+    }
+}
 
 /// 单个更新源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1086,5 +1126,33 @@ mod tests {
             sibling_path(exe, "old").unwrap(),
             PathBuf::from(r"D:\Tools\RustPin\rustpin.old.exe")
         );
+    }
+
+    #[test]
+    fn cached_update_sync_preserves_on_failure_and_clears_on_up_to_date() {
+        set_cached_available_update(None);
+        sync_cached_from_check_result(&UpdateCheckResult::UpdateAvailable {
+            current: "0.3.0".into(),
+            latest: "v0.4.0".into(),
+            url: "https://cnb.cool/rustpin.cnb/RustPin/-/releases/tag/v0.4.0".into(),
+            source: UpdateSource::Cnb,
+        });
+        assert_eq!(
+            cached_available_update().map(|u| u.latest),
+            Some("v0.4.0".to_string())
+        );
+
+        // 临时网络失败不应抹除已发现的新版本提示
+        sync_cached_from_check_result(&UpdateCheckResult::Failed("timeout".into()));
+        assert_eq!(
+            cached_available_update().map(|u| u.latest),
+            Some("v0.4.0".to_string())
+        );
+
+        sync_cached_from_check_result(&UpdateCheckResult::UpToDate {
+            current: "0.4.0".into(),
+            source: UpdateSource::Cnb,
+        });
+        assert_eq!(cached_available_update(), None);
     }
 }

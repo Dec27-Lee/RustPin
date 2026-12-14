@@ -43,7 +43,7 @@ pub(super) struct TabView<'a> {
     pub ai_test_status: Option<&'a (bool, String)>,
     pub update_checking: bool,
     pub update_installing: bool,
-    pub update_available: bool,
+    pub update_available: Option<&'a str>,
     pub download_progress: Option<crate::updater::DownloadProgress>,
     pub update_status: Option<&'a (bool, String, Option<String>)>,
 }
@@ -1487,7 +1487,12 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         pt,
     );
     let mut ry = cy + pt.card_pad_y;
-    let ver_text = format!("RustPin v{CURRENT_VERSION}（单文件绿色便携版 · MIT 开源协议）");
+    let ver_text = match view.update_available {
+        Some(latest) => {
+            format!("RustPin v{CURRENT_VERSION}（可更新至 {latest} · MIT 开源协议）")
+        }
+        None => format!("RustPin v{CURRENT_VERSION}（单文件绿色便携版 · MIT 开源协议）"),
+    };
     ctx.info_row(ry, "软件版本", &ver_text, true);
     ry += pt.row_h;
     ctx.info_row(
@@ -1518,7 +1523,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     );
     ry += pt.row_h;
 
-    // 检查更新行
+    // 检查 / 一键自动更新行（单按钮：有新版直接开始下载更新，无需再点二次下载按钮）
     let upd_w = (128.0 * s).round() as i32;
     let upd_rc = PhysicalRect::new(
         ix,
@@ -1526,8 +1531,12 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         upd_w as u32,
         pt.btn_h as u32,
     );
-    let upd_label = if view.update_checking {
+    let upd_label = if view.update_installing {
+        "正在更新..."
+    } else if view.update_checking {
         "正在检查..."
+    } else if view.update_available.is_some() {
+        "立即更新"
     } else {
         "检查更新"
     };
@@ -1548,49 +1557,17 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         rect: upd_rc,
     });
 
-    let mut status_left = upd_rc.right() + (12.0 * s).round() as i32;
-    if view.update_available {
-        let dl_w = (96.0 * s).round() as i32;
-        let dl_rc = PhysicalRect::new(status_left, upd_rc.y, dl_w as u32, pt.btn_h as u32);
-        draw_modern_button(
-            ctx.surface,
-            dl_rc,
-            if view.update_installing {
-                "正在更新..."
-            } else {
-                "立即更新"
-            },
-            ButtonStyle {
-                variant: ButtonVariant::Secondary,
-                hovered: ctx.hovered == Some(ControlId::InstallUpdate),
-                disabled: view.update_installing,
-            },
-            pt,
-            ctx.texts,
-        );
-        ctx.hits.push(HitItem {
-            id: ControlId::InstallUpdate,
-            rect: dl_rc,
-        });
-        status_left = dl_rc.right() + (12.0 * s).round() as i32;
-    }
-
-    let (upd_msg, upd_color) = if view.update_checking {
-        (
-            if view.update_installing {
-                "正在下载并校验安装包..."
-            } else {
-                "正在检查更新..."
-            }
-            .to_string(),
-            TEXT_HINT,
-        )
-    } else if let Some((ok, msg, _)) = view.update_status {
+    let status_left = upd_rc.right() + (12.0 * s).round() as i32;
+    let (upd_msg, upd_color) = if let Some((ok, msg, _)) = view.update_status {
         (msg.clone(), if *ok { SUCCESS_TEXT } else { DANGER })
+    } else if view.update_installing {
+        ("正在下载并校验安装包...".to_string(), TEXT_HINT)
+    } else if view.update_checking {
+        ("正在检查更新...".to_string(), TEXT_HINT)
     } else {
         (
             format!(
-                "通过 {} 检查和下载更新",
+                "点击检查，发现新版本将通过 {} 自动下载并重启更新",
                 if view.config.update_source == "github" {
                     "GitHub"
                 } else {

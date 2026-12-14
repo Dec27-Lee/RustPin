@@ -30,6 +30,7 @@ pub const CMD_UNTHRU_PINS: usize = 1005;
 pub const CMD_HISTORY: usize = 1006;
 pub const CMD_SETTINGS: usize = 1007;
 pub const CMD_TOGGLE_PINS: usize = 1008;
+pub const CMD_UPDATE: usize = 1009;
 pub const CMD_RECENT_COLOR_BASE: usize = 1100;
 
 pub struct TrayIcon {
@@ -116,11 +117,20 @@ impl TrayIcon {
         toggle_pins_hotkey: Option<&str>,
         pins_hidden: bool,
         recent_colors: &[String],
+        available_update: Option<&str>,
     ) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
+
+            if let Some(tag) = available_update {
+                let update_label: Vec<u16> = format!("● 发现新版本 {tag}（立即更新）\0")
+                    .encode_utf16()
+                    .collect();
+                let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATE, PCWSTR(update_label.as_ptr()));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
 
             let capture_label: Vec<u16> = format!("截图 ({capture_hotkey})\0")
                 .encode_utf16()
@@ -145,7 +155,13 @@ impl TrayIcon {
             let restore_label: Vec<u16> = "恢复上次关闭的贴图\0".encode_utf16().collect();
             let unthru_label: Vec<u16> = "取消所有贴图鼠标穿透\0".encode_utf16().collect();
             let history_label: Vec<u16> = "截图历史...\0".encode_utf16().collect();
-            let settings_label: Vec<u16> = "设置中心...\0".encode_utf16().collect();
+            let settings_label: Vec<u16> = if available_update.is_some() {
+                "设置中心（有新版本）...\0"
+            } else {
+                "设置中心...\0"
+            }
+            .encode_utf16()
+            .collect();
             let exit_label: Vec<u16> = "退出\0".encode_utf16().collect();
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE, PCWSTR(capture_label.as_ptr()));
