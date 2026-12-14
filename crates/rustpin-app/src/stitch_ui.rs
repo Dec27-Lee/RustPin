@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, blit_surface_with_texts,
     compute_floating_bar_pos, compute_popover_placement, draw_toolbar_button_bg,
-    draw_toolbar_divider, draw_toolbar_shell, mouse_point, render_popover_menu_layered,
-    toolbar_icon_color, track_mouse_leave, window_scale_factor, CursorKind, FloatingTooltip,
-    GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec, PopoverPlacement, WM_MOUSELEAVE,
+    draw_toolbar_divider, draw_toolbar_shell, exclude_window_from_capture, mouse_point,
+    render_popover_menu_layered, toolbar_icon_color, track_mouse_leave, window_scale_factor,
+    CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec,
+    PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::icons::{
     draw_autoscroll_icon, draw_chevron_icon, draw_horizontal_resize_icon, draw_vertical_resize_icon,
@@ -51,8 +52,8 @@ const DIRECTION_POPUP_WIDTH_BASE: f32 = 136.0;
 const TIMER_CAPTURE: usize = 1;
 const TIMER_AUTO_SCROLL: usize = 2;
 const HOTKEY_ESC_STITCH: i32 = 0x5101;
-const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(275);
-const AUTO_SCROLL_SETTLE: Duration = Duration::from_millis(165);
+const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(300);
+const AUTO_SCROLL_SETTLE: Duration = Duration::from_millis(200);
 const AUTO_SCROLL_IDLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +452,16 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 
     let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_STITCH);
     let tooltip = FloatingTooltip::new(scale)?;
+    // 排除全部长截图辅助窗口，防止工具栏、方向菜单、预览窗或“停止滚动”气泡被 GDI 抓屏录入拼接画面。
+    for aux_hwnd in [
+        frame.hwnd(),
+        bar_hwnd,
+        preview_hwnd,
+        popup_hwnd,
+        tooltip.hwnd(),
+    ] {
+        exclude_window_from_capture(aux_hwnd);
+    }
     let bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let preview_bgra = vec![0u8; preview.max_buffer_bytes()];
     let fonts = FontSet::new(scale);
@@ -1082,7 +1093,13 @@ unsafe extern "system" fn bar_wnd_proc(
                                 let (label, keys) = btn
                                     .kind
                                     .tooltip_parts(state.direction, state.auto_scrolling);
-                                state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
+                                state.tooltip.show_for_button_avoiding(
+                                    hwnd,
+                                    btn.rect,
+                                    Some(state.rect),
+                                    label,
+                                    keys,
+                                );
                             }
                         } else {
                             state.tooltip.hide();
@@ -1163,13 +1180,21 @@ unsafe extern "system" fn bar_wnd_proc(
                             state.scroll_anim_phase = 0.0;
                             if state.auto_scrolling {
                                 SetTimer(state.bar_hwnd, TIMER_AUTO_SCROLL, 55, None);
+                                // 启动自动滚动后立即隐藏按钮气泡，避免“停止滚动”提示遮挡或侵入选区底部。
+                                state.tooltip.hide();
                             } else {
                                 let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
+                                let (label, keys) = btn
+                                    .kind
+                                    .tooltip_parts(state.direction, state.auto_scrolling);
+                                state.tooltip.show_for_button_avoiding(
+                                    hwnd,
+                                    btn.rect,
+                                    Some(state.rect),
+                                    label,
+                                    keys,
+                                );
                             }
-                            let (label, keys) = btn
-                                .kind
-                                .tooltip_parts(state.direction, state.auto_scrolling);
-                            state.tooltip.show_for_button(hwnd, btn.rect, label, keys);
                             let _ = InvalidateRect(state.bar_hwnd, None, false);
                         }
                     });

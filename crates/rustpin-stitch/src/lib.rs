@@ -196,7 +196,7 @@ impl ScrollStitcher {
             return StitchUpdate::Unchanged;
         };
 
-        // 在重叠区内切换到新帧，避开上一帧视口边缘可能被截断的字形。
+        // 在重叠区内选择两帧高度吻合且优先位于行间空白的接缝行，避开上一帧底边截断字形或局部浮窗残留。
         // 按上一帧的实际尾栏长度定位接缝，即使两帧对白边或固定尾栏的估计不同也不会跳行。
         let row_bytes = w * 4;
         let prev_body_end = h - self.footer_height as usize;
@@ -204,7 +204,16 @@ impl ScrollStitcher {
         if overlap_end <= active_top {
             return StitchUpdate::NoOverlap;
         }
-        let seam = overlap_end - ((overlap_end - active_top) / 2).min(12);
+        let seam = choose_best_seam(
+            &self.last_frame,
+            curr_bgra,
+            w,
+            active_top,
+            overlap_end,
+            dy,
+            x_start,
+            x_end,
+        );
         let prev_frame_start = (self.body_height + self.footer_height) as usize - h;
         let keep_rows = prev_frame_start + seam + dy;
 
@@ -397,6 +406,74 @@ fn transpose_bgra(src: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn choose_best_seam(
+    prev: &[u8],
+    curr: &[u8],
+    w: usize,
+    active_top: usize,
+    overlap_end: usize,
+    dy: usize,
+    x0: usize,
+    x1: usize,
+) -> usize {
+    let overlap_h = overlap_end - active_top;
+    if overlap_h <= 4 {
+        return active_top + overlap_h / 2;
+    }
+
+    let bottom_margin = (overlap_h / 3).min(24);
+    let top_margin = (overlap_h / 4).min(12);
+    let hi = overlap_end.saturating_sub(bottom_margin).max(active_top);
+    let lo = (active_top + top_margin)
+        .min(hi)
+        .max(hi.saturating_sub(120));
+
+    let last_valid = overlap_end - 1;
+    let mut best_y = hi;
+    let mut best_cost = f32::MAX;
+    for y in lo..=hi {
+        let y_prev = y.saturating_sub(1).max(active_top);
+        let y_next = (y + 1).min(last_valid);
+        let d0 = row_mean_diff(prev, curr, w, y_prev + dy, y_prev, x0, x1, 2);
+        let d1 = row_mean_diff(prev, curr, w, y + dy, y, x0, x1, 2);
+        let d2 = row_mean_diff(prev, curr, w, y_next + dy, y_next, x0, x1, 2);
+        let local_diff = (d0 + d1 * 2.0 + d2) * 0.25;
+        let activity = row_horizontal_activity(curr, w, y, x0, x1);
+        let cost = local_diff * 8.0 + activity * 0.25;
+        if cost < best_cost {
+            best_cost = cost;
+            best_y = y;
+        }
+    }
+    best_y
+}
+
+/// 估算某一行在水平方向的像素跳变强度（纯背景行间空白为 0，穿过文字笔画的行明显偏高）。
+fn row_horizontal_activity(buf: &[u8], w: usize, row: usize, x0: usize, x1: usize) -> f32 {
+    if x1 <= x0 + 2 {
+        return 0.0;
+    }
+    let off = row * w * 4;
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut x = x0;
+    while x + 2 < x1 {
+        let p0 = off + x * 4;
+        let p1 = off + (x + 2) * 4;
+        sum += (buf[p0] as i32 - buf[p1] as i32).unsigned_abs() as u64;
+        sum += (buf[p0 + 1] as i32 - buf[p1 + 1] as i32).unsigned_abs() as u64;
+        sum += (buf[p0 + 2] as i32 - buf[p1 + 2] as i32).unsigned_abs() as u64;
+        count += 3;
+        x += 2;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum as f32 / count as f32
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row_mean_diff(
     a: &[u8],
     b: &[u8],
@@ -510,7 +587,44 @@ fn find_best_vertical_offset(
     }
     let verified_score = score(best_dy, 2, active_h);
     let verified_zero = score(0, 2, active_h);
-    (verified_score < 8.0 && verified_score * 1.45 + 0.08 < verified_zero).then_some(best_dy)
+    if verified_score < 8.0 && verified_score * 1.45 + 0.08 < verified_zero {
+        return Some(best_dy);
+    }
+
+    // 若帧底边存在短暂局部遮挡（如悬浮按钮或提示气泡），整块均值会被底边拉高；
+    // 此时若重叠区前 75% 主体几乎像素级吻合且显著优于零偏移，则仍接受该对齐，由最优接缝避开底边遮挡。
+    let overlap = active_h - best_dy;
+    let core_overlap = overlap * 3 / 4;
+    if core_overlap >= 24 {
+        let core_score = overlap_score(
+            prev,
+            curr,
+            w,
+            active_top,
+            best_dy,
+            core_overlap,
+            x0,
+            x1,
+            2,
+            core_overlap,
+        );
+        let core_zero = overlap_score(
+            prev,
+            curr,
+            w,
+            active_top,
+            0,
+            core_overlap,
+            x0,
+            x1,
+            2,
+            core_overlap,
+        );
+        if core_score < 1.5 && core_score * 1.45 + 0.08 < core_zero {
+            return Some(best_dy);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,6 +767,48 @@ mod tests {
             ));
         }
         assert_eq!(stitcher.snapshot().bgra, crop_window(&page, w, 0, 170).bgra);
+    }
+
+    #[test]
+    fn seam_avoids_transient_bottom_overlay_artifact() {
+        let w = 160;
+        let win_h = 140;
+        let mut page = vec![255; (w * 280 * 4) as usize];
+        for line in 0..18 {
+            for glyph in 0..15 {
+                let gx = 10 + glyph * 8;
+                let gy = 6 + line * 15;
+                for y in 0..8 {
+                    for x in 0..5 {
+                        if (x + y * (line + 2) + glyph * 3) % (3 + line % 4) <= 1 {
+                            let pixel = ((gy + y) * w + gx + x) as usize * 4;
+                            page[pixel..pixel + 3].fill(28);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 模拟上一帧底部局部被悬浮文字气泡短暂遮挡（例如“停止滚动”提示）
+        let mut f0 = crop_window(&page, w, 0, win_h);
+        for y in (win_h - 24)..(win_h - 2) {
+            for x in 45..115 {
+                let p = (y * w + x) as usize * 4;
+                f0.bgra[p..p + 4].copy_from_slice(&[20, 20, 20, 255]);
+            }
+        }
+        let f1 = crop_window(&page, w, 42, win_h);
+
+        let mut stitcher = ScrollStitcher::new(&f0);
+        assert_eq!(
+            stitcher.add_frame(&f1),
+            StitchUpdate::Appended {
+                added_rows: 42,
+                total_height: 182
+            }
+        );
+        // 接缝应自动避开 f0 底部遮挡区并切换到干净的 f1，最终结果与原页面完全一致
+        assert_eq!(stitcher.snapshot().bgra, crop_window(&page, w, 0, 182).bgra);
     }
 
     #[test]

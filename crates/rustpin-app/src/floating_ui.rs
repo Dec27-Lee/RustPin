@@ -25,13 +25,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect, LoadCursorW,
-    LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LWA_COLORKEY, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_SETICON, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, HTCAPTION, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEALL, IMAGE_ICON, LR_DEFAULTCOLOR, LWA_COLORKEY, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::icons::draw_checkmark_icon;
@@ -47,6 +47,14 @@ pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 const COLOR_KEY_MAGENTA: u32 = 0x00FF_00FF;
 const HOLLOW_FRAME_CLASS: windows::core::PCWSTR = w!("RustPin.HollowFrameWindow");
 const FLOATING_TOOLTIP_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingTooltipWindow");
+
+/// 将辅助浮窗标记为不参与屏幕捕获（Windows 10 2004+），避免长截图等 GDI 抓屏录入 UI 气泡或边框。
+pub(crate) fn exclude_window_from_capture(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
+}
 
 /// 统一绘制白底圆角工具栏底板与左侧 6 点抓手。
 pub(crate) fn draw_toolbar_shell(
@@ -822,10 +830,26 @@ impl FloatingTooltip {
         })
     }
 
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub(crate) fn show_for_button(
         &mut self,
         bar_hwnd: HWND,
         btn_rect: PhysicalRect,
+        label: &'static str,
+        keys: &'static [&'static str],
+    ) {
+        self.show_for_button_avoiding(bar_hwnd, btn_rect, None, label, keys);
+    }
+
+    /// 显示工具栏按钮提示气泡；若提供 `avoid_rect`，优先向不与该区域重叠的一侧弹出。
+    pub(crate) fn show_for_button_avoiding(
+        &mut self,
+        bar_hwnd: HWND,
+        btn_rect: PhysicalRect,
+        avoid_rect: Option<PhysicalRect>,
         label: &'static str,
         keys: &'static [&'static str],
     ) {
@@ -844,10 +868,33 @@ impl FloatingTooltip {
         let anchor_cx = bar_rc.left + btn_rect.x + btn_rect.width as i32 / 2;
         let tip_gap = t.tooltip_gap;
         let tip_x = (anchor_cx - tip_w / 2).clamp(8, (screen_w - tip_w - 8).max(8));
-        let tip_y = if bar_rc.top - tip_gap - tip_h >= 4 {
-            bar_rc.top - tip_gap - tip_h
+        let above_y = bar_rc.top - tip_gap - tip_h;
+        let below_y = bar_rc.bottom + tip_gap;
+        let fits_above = above_y >= 4;
+        let fits_below = below_y + tip_h <= screen_h - 4;
+
+        let tip_y = if let Some(avoid) = avoid_rect {
+            let above_hits = rects_overlap(
+                PhysicalRect::new(tip_x, above_y, tip_w as u32, tip_h as u32),
+                avoid,
+            );
+            let below_hits = rects_overlap(
+                PhysicalRect::new(tip_x, below_y, tip_w as u32, tip_h as u32),
+                avoid,
+            );
+            if fits_above && !above_hits {
+                above_y
+            } else if fits_below && !below_hits {
+                below_y
+            } else if fits_above {
+                above_y
+            } else {
+                below_y.clamp(4, (screen_h - tip_h - 4).max(4))
+            }
+        } else if fits_above {
+            above_y
         } else {
-            (bar_rc.bottom + tip_gap).min((screen_h - tip_h - 4).max(4))
+            below_y.min((screen_h - tip_h - 4).max(4))
         };
 
         ACTIVE_TOOLTIP.with(|slot| {
@@ -893,6 +940,10 @@ impl FloatingTooltip {
             }
         }
     }
+}
+
+fn rects_overlap(a: PhysicalRect, b: PhysicalRect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
 impl Drop for FloatingTooltip {
