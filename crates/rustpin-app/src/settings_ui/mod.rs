@@ -3,8 +3,8 @@
 //! 职责划分：
 //! - `mod.rs`：窗口生命周期、Win32 消息循环、滚动条拖拽、热键录制、定时器（提示淡出与重置二次确认）、
 //!   模态文件/目录浏览与配置导入导出调度，以及单行原生 `EDIT` 子类化；
-//! - [`controls`]：复选框/下拉/输入框/信息行公共表单控件、吸顶标题栏、现代半透明滚动条与下拉浮层绘制；
-//! - [`pages`]：7 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、关于）的内容布局与绘制。
+//! - [`controls`]：复选框/下拉/输入框/只读路径预览公共表单控件、吸顶标题栏、现代半透明滚动条与下拉浮层绘制；
+//! - [`pages`]：8 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、配置迁移、关于）的内容布局与绘制。
 
 mod controls;
 mod pages;
@@ -18,7 +18,7 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
-    write_text_to_clipboard, PlatformError, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+    PlatformError, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -186,17 +186,19 @@ pub(super) enum SettingsTab {
     Save,
     Ocr,
     Shortcuts,
+    ConfigMigration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::System,
         Self::Capture,
         Self::Annotation,
         Self::Save,
         Self::Ocr,
         Self::Shortcuts,
+        Self::ConfigMigration,
         Self::About,
     ];
 
@@ -208,6 +210,7 @@ impl SettingsTab {
             Self::Save => "保存",
             Self::Ocr => "文字识别",
             Self::Shortcuts => "快捷键",
+            Self::ConfigMigration => "配置迁移",
             Self::About => "关于",
         }
     }
@@ -232,17 +235,21 @@ pub(super) enum DropdownId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InputId {
-    SaveDir,
     FilePrefix,
     WatermarkText,
+    AiOcrEndpoint,
+    AiOcrModel,
+    AiOcrApiKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathField {
+    SaveDir,
     LocalOcrBridge,
     LocalOcrExe,
     LocalOcrDir,
     PpOcrWorker,
     PpOcrModels,
-    AiOcrEndpoint,
-    AiOcrModel,
-    AiOcrApiKey,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -276,8 +283,9 @@ pub(super) enum ControlId {
     Dropdown(DropdownId),
     DropdownOption(DropdownId, usize),
     Input(InputId),
-    BrowseFolder(InputId),
-    BrowseFile(InputId),
+    BrowseFolder(PathField),
+    BrowseFile(PathField),
+    ClearPath(PathField),
     BrowseDataDir,
     ResetDataDir,
     ToggleAiKeyVisibility,
@@ -285,13 +293,11 @@ pub(super) enum ControlId {
     ResetHotkey(HotkeyTarget),
     AddCaptureHotkey,
     RemoveCaptureHotkey(usize),
-    RecentColor(usize),
-    ClearRecentColors,
     ResetPalette,
     ResetAnnotationPrefs,
     ExportConfig,
-    ExportConfigRedacted,
     ImportConfig,
+    ExportLog,
     OpenConfigDir,
     OpenSaveDir,
     AutoDetectLocalOcr,
@@ -303,28 +309,33 @@ pub(super) enum ControlId {
 
 fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
     match id {
-        InputId::SaveDir => &mut cfg.save_dir,
         InputId::FilePrefix => &mut cfg.file_prefix,
         InputId::WatermarkText => &mut cfg.annotation.watermark_text,
-        InputId::LocalOcrBridge => &mut cfg.local_ocr_bridge,
-        InputId::LocalOcrExe => &mut cfg.local_ocr_exe,
-        InputId::LocalOcrDir => &mut cfg.local_ocr_dir,
-        InputId::PpOcrWorker => &mut cfg.pp_ocr_worker,
-        InputId::PpOcrModels => &mut cfg.pp_ocr_models,
         InputId::AiOcrEndpoint => &mut cfg.ai_ocr_endpoint,
         InputId::AiOcrModel => &mut cfg.ai_ocr_model,
         InputId::AiOcrApiKey => &mut cfg.ai_ocr_api_key,
     }
 }
 
+fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
+    match field {
+        PathField::SaveDir => &mut cfg.save_dir,
+        PathField::LocalOcrBridge => &mut cfg.local_ocr_bridge,
+        PathField::LocalOcrExe => &mut cfg.local_ocr_exe,
+        PathField::LocalOcrDir => &mut cfg.local_ocr_dir,
+        PathField::PpOcrWorker => &mut cfg.pp_ocr_worker,
+        PathField::PpOcrModels => &mut cfg.pp_ocr_models,
+    }
+}
+
 enum ModalDialogAction {
     BrowseFolder {
-        input: InputId,
+        field: PathField,
         title: &'static str,
         initial: Option<PathBuf>,
     },
     BrowseFile {
-        input: InputId,
+        field: PathField,
         title: &'static str,
         filter: &'static str,
         initial: Option<PathBuf>,
@@ -334,10 +345,12 @@ enum ModalDialogAction {
     },
     ResetDataDir,
     ExportConfig {
-        redacted: bool,
         toml: String,
     },
     ImportConfig,
+    ExportLog {
+        config: Box<AppConfig>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -417,7 +430,7 @@ pub fn refresh_update_badge() {
                         st.update_status = Some((
                             true,
                             format!(
-                                "发现新版本 {}（{}），点击左侧按钮一键更新",
+                                "发现新版本 {}（{}），点击右侧按钮一键更新",
                                 info.latest,
                                 info.source.label()
                             ),
@@ -696,7 +709,7 @@ fn sync_cached_update_into_state(st: &mut SettingsState) {
             st.update_status = Some((
                 true,
                 format!(
-                    "发现新版本 {}（{}），点击左侧按钮一键更新",
+                    "发现新版本 {}（{}），点击右侧按钮一键更新",
                     info.latest,
                     info.source.label()
                 ),
@@ -834,6 +847,7 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
         SettingsTab::Save => SettingsIconKind::Save,
         SettingsTab::Ocr => SettingsIconKind::Ocr,
         SettingsTab::Shortcuts => SettingsIconKind::Shortcuts,
+        SettingsTab::ConfigMigration => SettingsIconKind::ConfigMigration,
         SettingsTab::About => SettingsIconKind::About,
     };
     draw_settings_icon(surface, kind, cx, cy, s, c);
@@ -1455,39 +1469,32 @@ unsafe extern "system" fn settings_wnd_proc(
                                 persist_config(st, "已重置标注偏好", false);
                             }
                         }
-                        Some((ControlId::ClearRecentColors, _)) => {
+                        Some((ControlId::BrowseFolder(field), _)) => {
                             st.open_dropdown = None;
-                            if !st.config.recent_colors.is_empty() {
-                                st.config.recent_colors.clear();
-                                persist_config(st, "已清空取色历史", false);
-                            }
-                        }
-                        Some((ControlId::BrowseFolder(inp), _)) => {
-                            st.open_dropdown = None;
-                            let cur = input_field_mut(&mut st.config, inp).trim().to_string();
+                            let cur = path_field_mut(&mut st.config, field).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
-                            let title = match inp {
-                                InputId::SaveDir => "选择截图默认保存目录",
-                                InputId::LocalOcrDir => "选择本地 OCR 运行库目录",
-                                InputId::PpOcrModels => "选择 PP-OCR 模型文件目录",
+                            let title = match field {
+                                PathField::SaveDir => "选择截图默认保存目录",
+                                PathField::LocalOcrDir => "选择本地 OCR 运行库目录",
+                                PathField::PpOcrModels => "选择 PP-OCR 模型文件目录",
                                 _ => "选择文件夹",
                             };
                             modal_action = Some(ModalDialogAction::BrowseFolder {
-                                input: inp,
+                                field,
                                 title,
                                 initial,
                             });
                         }
-                        Some((ControlId::BrowseFile(inp), _)) => {
+                        Some((ControlId::BrowseFile(field), _)) => {
                             st.open_dropdown = None;
-                            let cur = input_field_mut(&mut st.config, inp).trim().to_string();
+                            let cur = path_field_mut(&mut st.config, field).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
-                            let (title, filter) = match inp {
-                                InputId::LocalOcrBridge => (
+                            let (title, filter) = match field {
+                                PathField::LocalOcrBridge => (
                                     "选择本地 OCR 桥接程序",
                                     "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
                                 ),
-                                InputId::LocalOcrExe => (
+                                PathField::LocalOcrExe => (
                                     "选择本地 OCR 组件",
                                     "OCR 组件 (*.exe;*.bin)\0*.exe;*.bin\0所有文件 (*.*)\0*.*\0\0",
                                 ),
@@ -1497,29 +1504,35 @@ unsafe extern "system" fn settings_wnd_proc(
                                 ),
                             };
                             modal_action = Some(ModalDialogAction::BrowseFile {
-                                input: inp,
+                                field,
                                 title,
                                 filter,
                                 initial,
                             });
                         }
+                        Some((ControlId::ClearPath(field), _)) => {
+                            st.open_dropdown = None;
+                            let slot = path_field_mut(&mut st.config, field);
+                            if !slot.is_empty() {
+                                slot.clear();
+                                persist_config(st, "路径已清除", false);
+                            }
+                        }
                         Some((ControlId::ExportConfig, _)) => {
                             st.open_dropdown = None;
                             modal_action = Some(ModalDialogAction::ExportConfig {
-                                redacted: false,
                                 toml: st.config.to_toml_string(),
-                            });
-                        }
-                        Some((ControlId::ExportConfigRedacted, _)) => {
-                            st.open_dropdown = None;
-                            modal_action = Some(ModalDialogAction::ExportConfig {
-                                redacted: true,
-                                toml: st.config.to_toml_string_redacted(),
                             });
                         }
                         Some((ControlId::ImportConfig, _)) => {
                             st.open_dropdown = None;
                             modal_action = Some(ModalDialogAction::ImportConfig);
+                        }
+                        Some((ControlId::ExportLog, _)) => {
+                            st.open_dropdown = None;
+                            modal_action = Some(ModalDialogAction::ExportLog {
+                                config: Box::new(st.config.clone()),
+                            });
                         }
                         Some((ControlId::Input(inp), rect)) => {
                             st.open_dropdown = None;
@@ -1611,19 +1624,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             if AppConfig::is_custom_data_dir() {
                                 modal_action = Some(ModalDialogAction::ResetDataDir);
-                            }
-                        }
-                        Some((ControlId::RecentColor(idx), _)) => {
-                            st.open_dropdown = None;
-                            if let Some(color) = st.config.recent_colors.get(idx).cloned() {
-                                if write_text_to_clipboard(&color).is_ok() {
-                                    set_notice(
-                                        st,
-                                        NoticeKind::Success,
-                                        format!("已复制 {color}"),
-                                        true,
-                                    );
-                                }
                             }
                         }
                         Some((ControlId::CheckUpdate, _)) => {
@@ -2040,7 +2040,7 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
 fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
     match action {
         ModalDialogAction::BrowseFolder {
-            input,
+            field,
             title,
             initial,
         } => {
@@ -2050,7 +2050,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             let path_str = chosen.to_string_lossy().into_owned();
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    *input_field_mut(&mut st.config, input) = path_str;
+                    *path_field_mut(&mut st.config, field) = path_str;
                     persist_config(st, "目录路径已更新", false);
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
@@ -2059,7 +2059,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             });
         }
         ModalDialogAction::BrowseFile {
-            input,
+            field,
             title,
             filter,
             initial,
@@ -2070,7 +2070,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             let path_str = chosen.to_string_lossy().into_owned();
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    *input_field_mut(&mut st.config, input) = path_str;
+                    *path_field_mut(&mut st.config, field) = path_str;
                     persist_config(st, "文件路径已更新", false);
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
@@ -2091,23 +2091,13 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
         ModalDialogAction::ResetDataDir => {
             switch_data_dir(hwnd, None);
         }
-        ModalDialogAction::ExportConfig { redacted, toml } => {
-            let default_name = if redacted {
-                "RustPin_config_safe.toml"
-            } else {
-                "RustPin_config.toml"
-            };
-            let title = if redacted {
-                "导出脱敏配置文件（不含 API Key）"
-            } else {
-                "导出完整配置文件"
-            };
+        ModalDialogAction::ExportConfig { toml } => {
             let Some(dest) = save_file_dialog(
                 hwnd,
-                title,
+                "导出配置文件",
                 "TOML 配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0",
                 "toml",
-                default_name,
+                "RustPin_config.toml",
                 Some(&AppConfig::app_data_dir()),
             ) else {
                 return;
@@ -2116,14 +2106,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     match write_res {
-                        Ok(()) => {
-                            let msg = if redacted {
-                                "已导出脱敏配置（已移除 API Key）"
-                            } else {
-                                "配置文件已导出"
-                            };
-                            set_notice(st, NoticeKind::Success, msg, true);
-                        }
+                        Ok(()) => set_notice(st, NoticeKind::Success, "配置文件已导出", true),
                         Err(err) => {
                             set_notice(st, NoticeKind::Warning, format!("导出失败：{err}"), true);
                         }
@@ -2154,6 +2137,40 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
                         }
                         Err(err) => {
                             set_notice(st, NoticeKind::Warning, format!("读取失败：{err}"), true);
+                        }
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+        }
+        ModalDialogAction::ExportLog { config } => {
+            let default_name = crate::logging::default_export_log_filename();
+            let initial_dir = crate::logging::default_export_log_dir();
+            let Some(dest) = save_file_dialog(
+                hwnd,
+                "导出诊断日志",
+                "日志文件 (*.log)\0*.log\0文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0",
+                "log",
+                &default_name,
+                Some(&initial_dir),
+            ) else {
+                return;
+            };
+            let report = crate::logging::build_diagnostic_log(&config);
+            let write_res = std::fs::write(&dest, report);
+            SETTINGS_WIN.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    match write_res {
+                        Ok(()) => set_notice(st, NoticeKind::Success, "诊断日志已导出", true),
+                        Err(err) => {
+                            set_notice(
+                                st,
+                                NoticeKind::Warning,
+                                format!("导出日志失败：{err}"),
+                                true,
+                            );
                         }
                     }
                     unsafe {
