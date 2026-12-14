@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "png",
  "rustpin-capture",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-capture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustpin-core",
  "thiserror",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "png",
  "thiserror",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-ocr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustpin-core",
  "thiserror",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustpin-core",
  "thiserror",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-recorder"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustpin-core",
  "tracing",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "rustpin-stitch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustpin-core",
 ]
