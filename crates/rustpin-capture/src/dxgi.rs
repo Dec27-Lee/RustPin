@@ -8,19 +8,39 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::error::CaptureError;
 
-const SUPPORTED_HDR_FORMATS: &[DXGI_FORMAT] =
-    &[DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
+/// SDR 输出只申请 8 位帧并原样直出，不做任何色调映射。
+const SDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_B8G8R8A8_UNORM];
+
+/// HDR 输出额外申请 FP16 帧，交付后再走 ACES 色调映射。
+const HDR_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
+
+/// 属于 HDR 传递函数（scRGB 线性 / PQ / HLG）的输出色彩空间。
+/// SDR（BT.709/BT.2020 的 G22/G24）即使是 10 位输出也不在此列：
+/// 决定是否需要色调映射的是传递函数而非位深。
+const HDR_COLOR_SPACES: &[DXGI_COLOR_SPACE_TYPE] = &[
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+];
 
 struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
 
@@ -134,18 +154,47 @@ fn create_d3d11_device(
 }
 
 fn create_duplication(
-    output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    output: &IDXGIOutput,
     device: &ID3D11Device,
 ) -> Result<IDXGIOutputDuplication, CaptureError> {
-    // 优先使用 DuplicateOutput1 以支持 HDR 显示器的 FP16 帧缓冲采集。
+    // 优先使用 DuplicateOutput1 按输出色彩空间申请帧格式。
+    // 向 DuplicateOutput1 声明支持 FP16 时，即便是 SDR 显示器，DWM 也会把画面
+    // 转成线性 FP16 帧交付；若再对其做 ACES，就会把 SDR 白（线性 1.0）当作
+    // HDR 亮度压缩，出现白被压灰、颜色过饱和的偏色。因此只有 HDR 输出才
+    // 申请 FP16，SDR 输出只申请 8 位帧原样直出。
+    let formats: &[DXGI_FORMAT] = if output_supports_hdr(output) {
+        HDR_FORMATS
+    } else {
+        SDR_FORMATS
+    };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        if let Ok(dupl) = unsafe { output5.DuplicateOutput1(device, 0, SUPPORTED_HDR_FORMATS) } {
+        if let Ok(dupl) = unsafe { output5.DuplicateOutput1(device, 0, formats) } {
             return Ok(dupl);
         }
     }
     let output1: IDXGIOutput1 = output.cast()?;
     let dupl = unsafe { output1.DuplicateOutput(device)? };
     Ok(dupl)
+}
+
+/// 判断单个输出当前是否处于 HDR 色彩空间。
+///
+/// GetDesc1 需要 IDXGIOutput6（Windows 10 1809+）；查询失败时按 SDR 处理，
+/// 走 8 位直出路径保证颜色正确，至多损失 HDR 动态范围，不会产生偏色。
+fn output_supports_hdr(output: &IDXGIOutput) -> bool {
+    let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+        return false;
+    };
+    let desc = match unsafe { output6.GetDesc1() } {
+        Ok(desc) => desc,
+        Err(_) => return false,
+    };
+    is_hdr_color_space(desc.ColorSpace)
+}
+
+/// 判断输出色彩空间是否属于 HDR 传递函数（scRGB/PQ/HLG）。纯逻辑，便于单测。
+fn is_hdr_color_space(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    HDR_COLOR_SPACES.contains(&color_space)
 }
 
 fn capture_output_into(
@@ -318,5 +367,44 @@ fn blit_mapped_to_virtual(
             "unsupported DXGI surface format: {}",
             other.0
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hdr_color_space;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709,
+        DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+    };
+
+    #[test]
+    fn hdr_transfer_functions_are_hdr() {
+        // scRGB（Windows HDR 桌面）与 PQ（HDR10）都必须走 FP16+ACES 路径。
+        assert!(is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+        assert!(is_hdr_color_space(
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        ));
+        assert!(is_hdr_color_space(
+            DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020
+        ));
+        assert!(is_hdr_color_space(
+            DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+        ));
+    }
+
+    #[test]
+    fn sdr_transfer_functions_are_not_hdr() {
+        // 普通 SDR 显示器（含 BT.2020 广色域但 gamma 2.2 的输出）必须直出，
+        // 否则会对 SDR 白做 ACES 压缩导致偏色。
+        assert!(!is_hdr_color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+        assert!(!is_hdr_color_space(
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020
+        ));
+        assert!(!is_hdr_color_space(
+            DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709
+        ));
     }
 }

@@ -306,7 +306,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     ctx.info_row(
         ry,
         "屏幕抓取管线",
-        "DXGI Desktop Duplication + HDR ACES 映射（自动回退 GDI）",
+        "DXGI Desktop Duplication（HDR 才走 FP16+ACES，自动回退 GDI）",
         false,
     );
     cy += card1_h + (24.0 * s).round() as i32;
