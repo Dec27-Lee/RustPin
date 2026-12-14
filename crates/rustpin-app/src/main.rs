@@ -31,11 +31,11 @@ use std::time::Instant;
 use rustpin_capture::capture_desktop;
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
-    enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, save_png_with_dialog,
-    write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration, PlatformError,
-    SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT, CMD_HISTORY,
-    CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS,
-    CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID,
+    enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, is_capture_hotkey_id,
+    save_png_with_dialog, write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration,
+    PlatformError, SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT,
+    CMD_HISTORY, CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN,
+    CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID,
     HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
@@ -66,12 +66,51 @@ struct AppController {
     hwnd: HWND,
     tray: TrayIcon,
     capture_hotkey: Option<HotKeyRegistration>,
+    capture_extra_hotkeys: Vec<Option<HotKeyRegistration>>,
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
     editing_pin: Option<HWND>,
     config: AppConfig,
     history: HistoryStore,
+}
+
+fn register_extra_capture_hotkeys(
+    hwnd: HWND,
+    specs: &[String],
+) -> (Vec<Option<HotKeyRegistration>>, bool) {
+    let mut regs = Vec::with_capacity(specs.len());
+    let mut conflict = false;
+    for (idx, spec) in specs.iter().enumerate() {
+        match HotKeyRegistration::register_capture_extra(hwnd, idx, spec) {
+            Ok(reg) => regs.push(Some(reg)),
+            Err(err) => {
+                warn!(index = idx, spec = %spec, "failed to bind extra capture hotkey: {err}");
+                regs.push(None);
+                conflict = true;
+            }
+        }
+    }
+    (regs, conflict)
+}
+
+fn format_capture_hotkey_summary(
+    primary: Option<&HotKeyRegistration>,
+    extras: &[Option<HotKeyRegistration>],
+) -> String {
+    let mut labels: Vec<&str> = Vec::with_capacity(1 + extras.len());
+    if let Some(p) = primary {
+        labels.push(p.label());
+    }
+    for reg in extras.iter().flatten() {
+        labels.push(reg.label());
+    }
+    match labels.as_slice() {
+        [] => "未绑定".to_string(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} / {second}"),
+        [first, rest @ ..] => format!("{first} (+{})", rest.len()),
+    }
 }
 
 impl AppController {
@@ -82,12 +121,21 @@ impl AppController {
                 .as_ref()
                 .map(|h| h.label().to_string())
                 .unwrap_or_else(|| "未绑定".into()),
+            capture_extra: self
+                .capture_extra_hotkeys
+                .iter()
+                .map(|reg| reg.as_ref().map(|h| h.label().to_string()))
+                .collect(),
             pin: self.pin_hotkey.as_ref().map(|h| h.label().to_string()),
             toggle_pins: self
                 .toggle_pins_hotkey
                 .as_ref()
                 .map(|h| h.label().to_string()),
         }
+    }
+
+    fn capture_summary_label(&self) -> String {
+        format_capture_hotkey_summary(self.capture_hotkey.as_ref(), &self.capture_extra_hotkeys)
     }
 
     fn visible_available_update(&self) -> Option<String> {
@@ -102,11 +150,7 @@ impl AppController {
     }
 
     fn build_tray_tooltip(&self) -> String {
-        let cap = self
-            .capture_hotkey
-            .as_ref()
-            .map(|h| h.label())
-            .unwrap_or("未绑定");
+        let cap = self.capture_summary_label();
         let base = match self.pin_hotkey.as_ref().map(|h| h.label()) {
             Some(p) => format!("RustPin ({cap} / {p})"),
             None => format!("RustPin ({cap})"),
@@ -125,6 +169,7 @@ impl AppController {
     /// 释放旧热键并按当前配置重新注册全局热键，返回冲突提示（如有）。
     fn rebind_hotkeys(&mut self) -> Option<String> {
         self.capture_hotkey = None;
+        self.capture_extra_hotkeys.clear();
         self.pin_hotkey = None;
         self.toggle_pins_hotkey = None;
 
@@ -136,6 +181,11 @@ impl AppController {
                 any_conflict = true;
             }
         }
+        let (extra_regs, extra_conflict) =
+            register_extra_capture_hotkeys(self.hwnd, &self.config.hotkey_capture_extra);
+        self.capture_extra_hotkeys = extra_regs;
+        any_conflict |= extra_conflict;
+
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
             Ok(reg) => self.pin_hotkey = Some(reg),
             Err(err) => {
@@ -159,9 +209,15 @@ impl AppController {
 
     fn apply_config(&mut self, next: AppConfig) -> (ActiveHotkeys, Option<String>) {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
+            || self.config.hotkey_capture_extra != next.hotkey_capture_extra
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
         let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
+        let expected_history_dir = AppConfig::app_data_dir().join("history");
+        if self.history.root() != expected_history_dir {
+            self.history = HistoryStore::open(expected_history_dir);
+            history_ui::refresh_if_open();
+        }
         pin::apply_pin_preferences(
             &next.pin_card_style,
             &next.pin_double_click,
@@ -519,14 +575,14 @@ fn run_app() -> Result<(), PlatformError> {
         config.pin_default_topmost,
     );
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
+    let (capture_extra_hotkeys, _) =
+        register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
 
-    let capture_label = capture_hotkey
-        .as_ref()
-        .map(|h| h.label())
-        .unwrap_or("未绑定");
+    let capture_label =
+        format_capture_hotkey_summary(capture_hotkey.as_ref(), &capture_extra_hotkeys);
     let tooltip = match pin_hotkey.as_ref().map(|h| h.label()) {
         Some(p) => format!("RustPin ({capture_label} / {p})"),
         None => format!("RustPin ({capture_label})"),
@@ -540,6 +596,7 @@ fn run_app() -> Result<(), PlatformError> {
         hwnd,
         tray,
         capture_hotkey,
+        capture_extra_hotkeys,
         pin_hotkey,
         toggle_pins_hotkey,
         overlay: None,
@@ -603,7 +660,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 return LRESULT(0);
             }
             match wparam.0 as i32 {
-                HOTKEY_CAPTURE_ID => controller.borrow_mut().start_capture(),
+                id if is_capture_hotkey_id(id) => controller.borrow_mut().start_capture(),
                 HOTKEY_PIN_ID => {
                     if let Err(err) = crate::pin::pin_from_clipboard() {
                         error!("failed to pin clipboard: {err}");
@@ -726,9 +783,10 @@ unsafe extern "system" fn controller_wnd_proc(
             match lparam.0 as u32 {
                 WM_LBUTTONDBLCLK => controller.borrow_mut().start_capture(),
                 WM_RBUTTONUP => {
-                    let (active, colors, available_tag) = {
+                    let (capture_summary, active, colors, available_tag) = {
                         let c = controller.borrow();
                         (
+                            c.capture_summary_label(),
                             c.active_hotkeys(),
                             c.config.recent_colors.clone(),
                             c.visible_available_update(),
@@ -736,7 +794,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     };
                     TrayIcon::show_context_menu(
                         hwnd,
-                        &active.capture,
+                        &capture_summary,
                         active.pin.as_deref(),
                         active.toggle_pins.as_deref(),
                         crate::pin::are_pins_hidden(),

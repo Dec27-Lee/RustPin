@@ -1,5 +1,5 @@
 name: ✨ 功能建议（Feature Request）
-description: 提议新功能、交互改进或性能优化，并提供可评估、可验收的需求背景
+description: 提议新功能、交互改进或性能优化
 title: "[Enhancement] "
 labels: ["enhancement"]
 
@@ -7,85 +7,32 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢建议！请重点说明**要解决的实际问题、使用场景和可验证的期望结果**；清晰的背景比直接指定实现方式更有助于评估需求。
-
-        - **项目定位提示**：RustPin 坚持 **极致轻量单文件（~1 MB 级）、Windows 原生零重型运行时、低常驻内存** 的核心原则；如建议可能明显增加体积或引入外部依赖，欢迎一并说明取舍。
-        - **隐私提示**：**请勿提交 API Key、密码或未经脱敏的隐私截图与配置。**
-
-  - type: checkboxes
-    id: checklist
-    attributes:
-      label: 提交前确认
-      options:
-        - label: 我已搜索现有 Issues（含已关闭），确认没有相同或高度相似的功能建议
-          required: true
-        - label: 我已移除或脱敏内容中的 API Key、密码和个人隐私信息
-          required: true
+        请重点说明**使用场景与想解决的问题**。RustPin 坚持 **~1 MB 单文件轻量定位**，欢迎结合这一特点提出建议。
 
   - type: dropdown
     id: area
     attributes:
-      label: 需求所属功能
-      description: 请选择最接近的功能模块（将用于自动分类）
+      label: 所属模块
       options:
-        - 多屏截图、UI 智能吸附或放大镜取色
-        - 矢量标注画布、工具栏或调色板
-        - 桌面贴图（Pin）或二次编辑
-        - OCR 文字识别或按需翻译
-        - 横向 / 纵向滚动长截图
-        - 区域录屏（MP4 / GIF / 音频 / 键鼠 HUD）
-        - 设置中心、历史中心或配置持久化
-        - 全局快捷键、系统托盘、自启动或窗口权限
-        - 检查更新、应用内热更新或下载源（GitHub / CNB）
-        - 性能、内存占用或单文件体积优化
+        - 截图 / UI 吸附 / 取色
+        - 标注画布 / 调色板
+        - 桌面贴图（Pin）
+        - OCR 识别 / 翻译
+        - 滚动长截图
+        - 区域录屏（MP4 / GIF / 键鼠 HUD）
+        - 设置 / 历史 / 配置
+        - 热键 / 托盘 / 系统权限
+        - 检查更新 / 热更新
+        - 性能 / 内存 / 体积优化
         - 其他
     validations:
       required: true
-
-  - type: dropdown
-    id: request_type
-    attributes:
-      label: 需求类型
-      options:
-        - 新增目前不存在的功能
-        - 改进现有功能或操作流程
-        - 新增快捷键、自定义配置或导出选项
-        - 扩展 OCR / 翻译引擎或协议兼容
-        - 提升性能、稳定性、高刷/多屏体验或内存效率
-        - 其他
-    validations:
-      required: true
-
-  - type: input
-    id: version
-    attributes:
-      label: 当前使用的 RustPin 版本
-      description: 请填写「设置中心 → 关于」显示的完整版本；源码构建请同时提供 commit 哈希
-      placeholder: "例如：v0.3.0 / dev build (commit a2b3d66)"
-    validations:
-      required: true
-
-  - type: textarea
-    id: scenario
-    attributes:
-      label: 使用场景与目标用户
-      description: 请说明在什么任务或工作流中需要该功能，以及大致使用频率
-      placeholder: |
-        使用人群：例如开发者、设计师、文档编写者、日常办公用户
-        使用场景：在什么任务或流程中需要该能力
-        使用频率：每天多次 / 偶尔 / 特定场景
-    validations:
-      required: false
 
   - type: textarea
     id: problem
     attributes:
-      label: 现状与痛点
-      description: 请描述目前如何完成这项工作、现有限制及其具体成本
-      placeholder: |
-        当前操作流程：
-        遇到的限制或额外操作成本：
-        是否存在临时替代方案，为什么仍不够用：
+      label: 使用场景与痛点
+      placeholder: 在什么场景下需要这个功能？目前遇到什么不便？
     validations:
       required: true
 
@@ -93,74 +40,17 @@ body:
     id: proposal
     attributes:
       label: 期望的功能与交互
-      description: 请描述触发入口（快捷键/工具栏/右键菜单/设置项）、操作流程、默认行为与异常提示
-      placeholder: |
-        1. 从哪个入口开始（截图选区 / 贴图右键 / 托盘菜单 / 设置中心）
-        2. 用户可执行哪些操作
-        3. 应展示或产出什么结果
-        4. 对默认值、快捷键冲突、失败提示或持久化配置有什么要求
+      description: 描述期望入口、操作方式或效果；可直接拖入参考截图
+      placeholder: 期望怎么触发、展示或产出什么结果？
     validations:
       required: true
-
-  - type: textarea
-    id: acceptance
-    attributes:
-      label: 验收标准
-      description: 请用可观察、可验证的结果描述何时可以认为需求已完成
-      placeholder: |
-        - [ ] 当 ... 时，可以 ...
-        - [ ] 操作完成后，应显示 / 输出 ...
-        - [ ] 在多屏混合 DPI / 高刷环境下，仍能 ...
-    validations:
-      required: false
-
-  - type: dropdown
-    id: impact
-    attributes:
-      label: 使用频率与影响
-      description: 请选择最符合当前情况的一项，便于维护者评估优先级
-      options:
-        - 阻塞核心工作流，且没有可用替代方案
-        - 每天高频使用，现有流程操作成本明显
-        - 偶尔使用，希望减少步骤或提升体验
-        - 探索性需求，用于讨论未来可行性
-    validations:
-      required: false
-
-  - type: dropdown
-    id: compatibility
-    attributes:
-      label: 对现有行为与轻量定位的影响
-      description: 说明该需求是否改变已有默认行为、配置格式或单文件体积定位
-      options:
-        - 仅新增能力，不改变现有默认行为，且不影响单文件轻量定位
-        - 需要调整现有行为或 config.toml 配置，但应保持向后兼容
-        - 可能包含不兼容变更，或需要引入额外外部依赖
-        - 暂不确定
-    validations:
-      required: true
-
-  - type: textarea
-    id: alternatives
-    attributes:
-      label: 替代方案或同类工具参考
-      description: 可填写目前使用的临时方案，或 PixPin / Snipaste / ShareX 等工具的参考交互及其优缺点
-      placeholder: 可选
-    validations:
-      required: false
-
-  - type: textarea
-    id: references
-    attributes:
-      label: 原型、截图或参考资料
-      description: 可直接拖入草图、截图或录屏，也可附上相关文档链接；请先脱敏
-      placeholder: 可选
-    validations:
-      required: false
 
   - type: checkboxes
-    id: pr
+    id: checklist
     attributes:
-      label: 是否愿意提交 PR 实现当前 Issue
+      label: 提交前确认
       options:
-        - label: 我愿意在方案确认后尝试提交 PR（确认后可在评论区回复「我想做」认领）
+        - label: 我已搜索现有 Issues，确认没有重复建议
+          required: true
+        - label: 我愿意在方案确认后提交 PR 实现（确认后可评论「我想做」认领）
+          required: false

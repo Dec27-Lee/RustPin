@@ -30,19 +30,19 @@ jobs:
             const add = [];
 
             // 请与 .github/ISSUE_TEMPLATE/01-bug_report.yml 及 02-feature_request.yml
-            // 中的下拉选项文案保持完全一致；修改文案时须同步更新本映射。
+            // 中的「所属模块」下拉选项文案保持完全一致；修改文案时须同步更新本映射。
             const areaMap = {
-              '多屏截图、UI 智能吸附或放大镜取色': 'area: capture',
-              '矢量标注画布、工具栏或调色板': 'area: canvas',
-              '桌面贴图（Pin）或二次编辑': 'area: pin',
-              'OCR 文字识别或按需翻译': 'area: ocr',
-              '横向 / 纵向滚动长截图': 'area: stitch',
-              '区域录屏（MP4 / GIF / 音频 / 键鼠 HUD）': 'area: record',
-              '设置中心、历史中心或配置持久化': 'area: settings',
-              '全局快捷键、系统托盘、自启动或窗口权限': 'area: platform',
-              '检查更新、应用内热更新或下载源（GitHub / CNB）': 'area: updater',
-              '性能、高刷掉帧、内存占用或崩溃闪退': 'area: performance',
-              '性能、内存占用或单文件体积优化': 'area: performance',
+              '截图 / UI 吸附 / 取色': 'area: capture',
+              '标注画布 / 调色板': 'area: canvas',
+              '桌面贴图（Pin）': 'area: pin',
+              'OCR 识别 / 翻译': 'area: ocr',
+              '滚动长截图': 'area: stitch',
+              '区域录屏（MP4 / GIF / 键鼠 HUD）': 'area: record',
+              '设置 / 历史 / 配置': 'area: settings',
+              '热键 / 托盘 / 系统权限': 'area: platform',
+              '检查更新 / 热更新': 'area: updater',
+              '性能 / 内存 / 崩溃': 'area: performance',
+              '性能 / 内存 / 体积优化': 'area: performance',
             };
 
             const labelMeta = {
@@ -57,7 +57,7 @@ jobs:
               'area: updater': { color: 'C2E0C6', description: '检查更新、应用内热更新与 GitHub/CNB 源' },
               'area: performance': { color: 'E99695', description: '帧率、内存占用、单文件体积与崩溃稳定性' },
               'status: needs-info': { color: 'D4C5F9', description: '缺少版本、环境或核心背景信息，待补充' },
-              'status: needs-reproduction': { color: 'FEF2C0', description: '缺少最小复现步骤或实际/期望对照信息' },
+              'status: needs-reproduction': { color: 'FEF2C0', description: '缺少复现步骤或关键现象描述' },
             };
 
             const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -80,7 +80,7 @@ jobs:
               !value || value === '_No response_' || value === '无' || value === '无。';
 
             // 1. 模块分类标签
-            const area = firstSection('问题所属功能', '需求所属功能');
+            const area = firstSection('所属模块', '问题所属功能', '需求所属功能');
             const areaLabel = areaMap[area];
             if (areaLabel && !current.has(areaLabel)) {
               add.push(areaLabel);
@@ -92,27 +92,19 @@ jobs:
             const isFeature = current.has('enhancement') || /^\[Enhancement\]/i.test(title);
 
             if (isBug) {
-              if (
-                blank(section('RustPin 版本')) ||
-                blank(section('Windows 系统版本')) ||
-                blank(section('显示器、DPI 缩放与 HDR 环境'))
-              ) {
+              if (blank(section('版本与环境'))) {
                 if (!current.has('status: needs-info')) {
                   add.push('status: needs-info');
                 }
               }
-              if (
-                blank(section('最小复现步骤')) ||
-                blank(section('期望行为')) ||
-                blank(section('实际行为'))
-              ) {
+              if (blank(section('问题描述与复现步骤'))) {
                 if (!current.has('status: needs-reproduction')) {
                   add.push('status: needs-reproduction');
                 }
               }
             } else if (isFeature) {
               if (
-                blank(section('现状与痛点')) ||
+                blank(section('使用场景与痛点')) ||
                 blank(section('期望的功能与交互'))
               ) {
                 if (!current.has('status: needs-info')) {

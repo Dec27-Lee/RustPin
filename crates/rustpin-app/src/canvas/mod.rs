@@ -168,6 +168,7 @@ impl StepFormat {
 
 #[derive(Debug, Clone)]
 pub struct TextEdit {
+    pub anchor: PhysicalPoint,
     pub pos: PhysicalPoint,
     pub text: String,
     pub color: Rgba,
@@ -175,6 +176,16 @@ pub struct TextEdit {
     pub bold: bool,
     pub italic: bool,
     pub outline: bool,
+}
+
+fn compute_text_edit_pos(
+    anchor: PhysicalPoint,
+    font_size: u32,
+    bold: bool,
+    italic: bool,
+) -> PhysicalPoint {
+    let (ox, oy) = crate::text::measure_text_caret_offset(font_size as i32, bold, italic);
+    PhysicalPoint::new(anchor.x - ox, anchor.y - oy)
 }
 
 #[derive(Debug, Clone)]
@@ -401,7 +412,7 @@ impl Default for AnnotationCanvas {
             shape_corner_radius: 0,
             line_style: LineStyle::Solid,
             arrow_style: ArrowStyle::OpenSingle,
-            text_size: 22,
+            text_size: 50,
             text_bold: true,
             text_italic: false,
             text_outline: true,
@@ -869,6 +880,7 @@ impl AnnotationCanvas {
             edit.outline = self.text_outline;
             edit.font_size = self.text_size;
             edit.color = self.color;
+            edit.pos = compute_text_edit_pos(edit.anchor, edit.font_size, edit.bold, edit.italic);
         } else if let Some(Annotation::Text {
             bold,
             italic,
@@ -1228,8 +1240,11 @@ impl AnnotationCanvas {
             }
             ToolKind::Text => {
                 self.commit_text();
+                let pos =
+                    compute_text_edit_pos(pt, self.text_size, self.text_bold, self.text_italic);
                 self.editing_text = Some(TextEdit {
-                    pos: pt,
+                    anchor: pt,
+                    pos,
                     text: String::new(),
                     color: self.color,
                     font_size: self.text_size,
@@ -1674,5 +1689,33 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             (color.r, color.g, color.b, color.a).hash(h);
             (font_size, opacity, angle_deg, spacing, offset_x, offset_y).hash(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_edit_centers_caret_on_click_and_updates_when_resizing() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Text);
+        let click = PhysicalPoint::new(200, 300);
+        canvas.begin_draw(click);
+
+        let edit = canvas.editing_text.as_ref().expect("editing_text active");
+        assert_eq!(edit.anchor, click);
+        assert!(
+            edit.pos.y < click.y,
+            "top-left render origin should sit above clicked caret center"
+        );
+
+        let pos_default = edit.pos.y;
+        canvas.set_thickness_value(64.0);
+        let pos_64 = canvas.editing_text.as_ref().unwrap().pos.y;
+        assert!(
+            pos_64 < pos_default,
+            "larger font size must shift render origin higher to keep caret centered on click"
+        );
     }
 }

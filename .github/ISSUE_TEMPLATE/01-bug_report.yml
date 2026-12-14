@@ -1,5 +1,5 @@
 name: 🐛 问题反馈（Bug Report）
-description: 报告可复现的软件缺陷、崩溃闪退、渲染异常或系统兼容性问题
+description: 报告软件故障、崩溃、渲染或兼容性问题
 title: "[Bug] "
 labels: ["bug"]
 
@@ -7,175 +7,65 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！请尽量完整填写以下信息；缺少版本号、显示器/DPI 环境或最小复现步骤时，维护者可能无法定位问题。
+        日志位于 `%APPDATA%\RustPin\error.log`（设置中心可一键打开配置目录）。**提交前请务必对 API Key 和个人隐私打码。**
 
-        - **错误日志位置**：Release 构建发生 `WARN/ERROR` 时会自动追加记录至 `%APPDATA%\RustPin\error.log`（可在 **设置中心 → 系统 / 关于 → 打开配置目录** 一键直达）。
-        - **安全与隐私红线**：**请勿提交 AI OCR API Key、代理密码、个人隐私截图，或未脱敏的 `config.toml` / 日志内容。**
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 截图 / UI 吸附 / 取色
+        - 标注画布 / 调色板
+        - 桌面贴图（Pin）
+        - OCR 识别 / 翻译
+        - 滚动长截图
+        - 区域录屏（MP4 / GIF / 键鼠 HUD）
+        - 设置 / 历史 / 配置
+        - 热键 / 托盘 / 系统权限
+        - 检查更新 / 热更新
+        - 性能 / 内存 / 崩溃
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 版本与环境
+      description: 填写 RustPin 版本与 Windows 版本；涉及多屏 / 高 DPI / HDR 或特定 OCR 引擎时请一并注明
+      placeholder: "例如：v0.3.0 / Win11 24H2 x64 / 双屏 4K 150% HDR 开"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 简述现象、最小复现步骤与期望结果（如有报错请贴原文）
+      placeholder: |
+        现象：
+        复现步骤：
+        1. 
+        2. 
+        期望结果：
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_and_media
+    attributes:
+      label: 截图、录屏或日志（可选）
+      description: 可直接拖入截图/GIF，或粘贴 error.log 相关片段（注意脱敏）
+      placeholder: 可选
+    validations:
+      required: false
 
   - type: checkboxes
     id: checklist
     attributes:
       label: 提交前确认
       options:
-        - label: 我已搜索现有 Issues（含已关闭），确认没有重复问题
+        - label: 我已搜索现有 Issues 确认无重复，且已对截图/日志中的 API Key 与隐私信息脱敏
           required: true
-        - label: 我已尽量确认该问题在最新 Release 版本中仍可复现（或已在下方注明所用版本 / commit）
-          required: true
-        - label: 我已移除或脱敏截图、配置与日志中的 API Key、密码和个人隐私信息
-          required: true
-
-  - type: dropdown
-    id: area
-    attributes:
-      label: 问题所属功能
-      description: 请选择最接近问题发生位置的功能模块（将用于自动分类）
-      options:
-        - 多屏截图、UI 智能吸附或放大镜取色
-        - 矢量标注画布、工具栏或调色板
-        - 桌面贴图（Pin）或二次编辑
-        - OCR 文字识别或按需翻译
-        - 横向 / 纵向滚动长截图
-        - 区域录屏（MP4 / GIF / 音频 / 键鼠 HUD）
-        - 设置中心、历史中心或配置持久化
-        - 全局快捷键、系统托盘、自启动或窗口权限
-        - 检查更新、应用内热更新或下载源（GitHub / CNB）
-        - 性能、高刷掉帧、内存占用或崩溃闪退
-        - 其他
-    validations:
-      required: true
-
-  - type: input
-    id: version
-    attributes:
-      label: RustPin 版本
-      description: 请填写「设置中心 → 关于」页面显示的完整版本号；源码构建请同时提供 commit 哈希
-      placeholder: "例如：v0.3.0 / dev build (commit a2b3d66)"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: source
-    attributes:
-      label: 获取或运行方式
-      options:
-        - GitHub Releases 单文件便携版
-        - CNB 国内源单文件便携版
-        - 应用内热更新升级
-        - 源码自行构建（cargo build --release）
-        - 源码调试运行（cargo run）
-        - 其他
-    validations:
-      required: true
-
-  - type: input
-    id: os
-    attributes:
-      label: Windows 系统版本
-      description: 可按 Win+R 输入 winver 查看完整版本与内部版本号
-      placeholder: "例如：Windows 11 24H2 (Build 26100) x64 / Windows 10 22H2 x64"
-    validations:
-      required: true
-
-  - type: input
-    id: display
-    attributes:
-      label: 显示器、DPI 缩放与 HDR 环境
-      description: 截图、贴图、长截图与录屏问题高度依赖多屏拓扑与 DPI；与显示环境无关时请填写“不适用”
-      placeholder: "例如：双屏（主屏 3840×2160 150% 144Hz HDR 开 + 副屏 1920×1080 100% 60Hz HDR 关）"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: runtime_context
-    attributes:
-      label: 相关运行环境（可多选）
-      description: 涉及权限、OCR 引擎、代理或特殊窗口环境时请勾选；不涉及可留空
-      multiple: true
-      options:
-        - 普通用户权限运行
-        - 管理员权限运行
-        - 本地 OCR（MMMojo）
-        - Windows 原生 OCR
-        - PP-OCR 离线引擎
-        - AI 多模态 OCR（OpenAI / Ollama / Anthropic）
-        - 开启了系统代理 / VPN
-        - 远程桌面（RDP）/ 虚拟机 / 全屏独占游戏
-        - 不适用
-    validations:
-      required: false
-
-  - type: textarea
-    id: description
-    attributes:
-      label: 问题描述
-      description: 请说明问题发生的界面、目标窗口（如 Chrome / VS Code / 微信 / 游戏）以及稳定复现还是偶发
-      placeholder: |
-        在哪个功能或操作中发生？
-        涉及的目标窗口或内容是什么？
-        每次都能复现，还是偶发（大致频率）？
-    validations:
-      required: true
-
-  - type: textarea
-    id: reproduction
-    attributes:
-      label: 最小复现步骤
-      description: 请从启动或唤起 RustPin 开始，按顺序列出可重复操作的最小步骤；若偶发，请描述触发前的大致操作
-      placeholder: |
-        1. 启动 RustPin（普通/管理员权限）
-        2. 按 F1 唤起截图并框选 ...
-        3. 点击 / 按下 ...
-        4. 观察到 ...
-    validations:
-      required: true
-
-  - type: textarea
-    id: expected
-    attributes:
-      label: 期望行为
-      placeholder: 描述你认为正确的结果
-    validations:
-      required: true
-
-  - type: textarea
-    id: actual
-    attributes:
-      label: 实际行为
-      description: 请描述实际现象并粘贴完整错误文本，不要仅写“报错了”或“没反应”
-      placeholder: 描述实际表现，并附上完整错误提示文本
-    validations:
-      required: true
-
-  - type: textarea
-    id: logs
-    attributes:
-      label: 相关日志（%APPDATA%\RustPin\error.log）
-      description: 请粘贴问题发生前后的日志片段（或 Debug 控制台输出）；提交前务必脱敏
-      render: shell
-    validations:
-      required: false
-
-  - type: textarea
-    id: screenshots
-    attributes:
-      label: 截图或录屏
-      description: 可直接拖入截图、GIF 或短视频；请先遮盖账号、API Key 与个人隐私内容
-      placeholder: 可选
-    validations:
-      required: false
-
-  - type: textarea
-    id: extra
-    attributes:
-      label: 其他补充
-      description: 例如：重置配置 / 切换 OCR 引擎 / 以管理员身份运行后的对照结果，或临时规避方式
-      placeholder: 可选
-    validations:
-      required: false
-
-  - type: checkboxes
-    id: pr
-    attributes:
-      label: 是否愿意提交 PR 修复当前 Issue
-      options:
-        - label: 我愿意尝试排查并提交 PR（提交 Issue 后可在评论区回复「我想做」认领）
+        - label: 我愿意尝试排查并提交 PR（提交后可评论「我想做」认领）
+          required: false

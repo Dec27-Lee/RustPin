@@ -37,6 +37,10 @@ impl HistoryStore {
         store
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
     }
@@ -50,6 +54,7 @@ impl HistoryStore {
         let Ok(content) = fs::read_to_string(self.index_path()) else {
             return;
         };
+        let mut any_remapped = false;
         for line in content.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() < 6 {
@@ -63,7 +68,18 @@ impl HistoryStore {
             ) else {
                 continue;
             };
-            let path = PathBuf::from(parts[5]);
+            let raw_path = PathBuf::from(parts[5]);
+            let path = if raw_path.is_file() {
+                raw_path
+            } else if let Some(name) = raw_path.file_name() {
+                let relocated = self.root.join(name);
+                if relocated.is_file() {
+                    any_remapped = true;
+                }
+                relocated
+            } else {
+                raw_path
+            };
             if path.is_file() {
                 self.entries.push(HistoryEntry {
                     id,
@@ -74,6 +90,9 @@ impl HistoryStore {
                     path,
                 });
             }
+        }
+        if any_remapped {
+            self.save_index();
         }
     }
 

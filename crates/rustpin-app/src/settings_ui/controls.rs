@@ -2,9 +2,9 @@
 //!
 //! 职责划分：
 //! - [`PageCtx`]：封装当前页渲染上下文（像素画布、文本队列、命中列表、面板主题与交互状态），
-//!   提供高复用的复选框行、下拉选择行、信息行、带浏览/小眼睛扩展的输入框行以及分组标题；
+//!   提供高复用的复选框行、下拉选择行、只读路径预览行、右侧操作按钮行、带小眼睛扩展的输入框行以及分组标题；
 //! - [`draw_overlay_layer`]：在第二阶段覆盖绘制吸顶标题栏、分色自动淡出提示胶囊、
-//!   现代半透明滚动条及全部 12 组下拉浮层菜单，彻底杜绝滚动文字穿透。
+//!   现代半透明滚动条及全部下拉浮层菜单，彻底杜绝滚动文字穿透。
 
 use rustpin_core::{PhysicalRect, Rgba};
 
@@ -13,12 +13,13 @@ use crate::floating_ui::{
     draw_modern_button, draw_modern_checkbox, draw_modern_dropdown, draw_modern_input, ButtonStyle,
     ButtonVariant,
 };
-use crate::icons::draw_eye_icon;
+use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
 use crate::text::{TextAlign, TextRun, TextStyle};
 use crate::theme::{
     PanelTheme, ACCENT, CONTROL_BORDER, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER,
-    SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TEXT_MUTED, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON,
+    TOOLBAR_ICON_DISABLED, WHITE,
 };
 
 use super::{
@@ -29,12 +30,28 @@ use super::{
     WATERMARK_OPACITY_OPTIONS,
 };
 
-/// 输入框行右侧可选附属控件（浏览文件/目录按钮，或 API Key 明文显示/隐藏小眼睛按钮）。
+/// 输入框行右侧可选附属控件（目前仅用于 API Key 明文显示/隐藏切换）。
 #[derive(Debug, Clone, Copy)]
 pub(super) enum InputAccessory {
     None,
-    Browse(ControlId),
     EyeToggle { visible: bool, id: ControlId },
+}
+
+/// 路径预览控件对应的目标类型（区分目录与文件图标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathKind {
+    Folder,
+    File,
+}
+
+/// 路径预览行右上角操作按钮描述。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PathAction {
+    pub label: &'static str,
+    pub id: ControlId,
+    pub variant: ButtonVariant,
+    pub disabled: bool,
+    pub width_dp: f32,
 }
 
 /// 表单行共享上下文，消除各分页重复传递 10+ 绘图参数的样板代码。
@@ -64,6 +81,16 @@ impl PageCtx<'_, '_> {
     #[inline]
     pub fn inner_w(&self) -> i32 {
         self.content_w - self.pt.card_pad_x * 2
+    }
+
+    /// 两行式只读路径预览控件的总行高（顶部标题+按钮，底部全宽柔和预览槽）。
+    pub fn path_row_height(&self) -> i32 {
+        let s = self.scale();
+        (8.0 * s).round() as i32
+            + (32.0 * s).round() as i32
+            + (8.0 * s).round() as i32
+            + (34.0 * s).round() as i32
+            + (12.0 * s).round() as i32
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
@@ -180,33 +207,173 @@ impl PageCtx<'_, '_> {
         }
     }
 
-    pub fn info_row(&mut self, row_y: i32, label: &str, value: &str, divider_below: bool) {
+    /// 左侧标签 + 右侧单个操作按钮的标准行。
+    #[allow(clippy::too_many_arguments)]
+    pub fn action_row(
+        &mut self,
+        row_y: i32,
+        label: &str,
+        btn_label: &str,
+        btn_width_dp: f32,
+        variant: ButtonVariant,
+        disabled: bool,
+        id: ControlId,
+        divider_below: bool,
+    ) {
         let s = self.scale();
         let ix = self.inner_x();
-        let left_w = (180.0 * s).round() as i32;
+        let btn_w = (btn_width_dp * s).round() as i32;
+        let btn_x = self.content_x + self.content_w - self.pt.card_pad_x - btn_w;
+        let btn_rc = PhysicalRect::new(
+            btn_x,
+            row_y + (self.pt.row_h - self.pt.btn_h) / 2,
+            btn_w as u32,
+            self.pt.btn_h as u32,
+        );
         self.texts.push(TextRun {
             x: ix,
             y: row_y,
-            width: left_w,
+            width: (btn_x - ix - (12.0 * s).round() as i32).max(80),
             height: self.pt.row_h,
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
             color: TOOLBAR_ICON,
         });
-        self.texts.push(TextRun {
-            x: ix + left_w,
-            y: row_y,
-            width: (self.inner_w() - left_w).max(100),
-            height: self.pt.row_h,
-            text: value.into(),
-            style: TextStyle::UiBody,
-            align: TextAlign::LeftEllipsis,
-            color: TEXT_HINT,
-        });
+        draw_modern_button(
+            self.surface,
+            btn_rc,
+            btn_label,
+            ButtonStyle {
+                variant,
+                hovered: self.hovered == Some(id),
+                disabled,
+            },
+            self.pt,
+            self.texts,
+        );
+        if !disabled {
+            self.hits.push(HitItem { id, rect: btn_rc });
+        }
         if divider_below {
             self.draw_row_divider(row_y, self.pt.row_h);
         }
+    }
+
+    /// 两行式只读路径预览控件：上排为标签与右侧操作按钮，下排为全宽灰底带图标的只读路径预览槽。
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_preview_row(
+        &mut self,
+        row_y: i32,
+        label: &str,
+        kind: PathKind,
+        value: &str,
+        placeholder: &str,
+        actions: &[PathAction],
+        divider_below: bool,
+    ) -> i32 {
+        let s = self.scale();
+        let ix = self.inner_x();
+        let iw = self.inner_w();
+        let top_pad = (8.0 * s).round() as i32;
+        let header_h = (32.0 * s).round() as i32;
+        let mid_gap = (8.0 * s).round() as i32;
+        let well_h = (34.0 * s).round() as i32;
+        let total_h = self.path_row_height();
+
+        let btn_gap = (8.0 * s).round() as i32;
+        let mut total_btns_w = 0i32;
+        for (i, act) in actions.iter().enumerate() {
+            if i > 0 {
+                total_btns_w += btn_gap;
+            }
+            total_btns_w += (act.width_dp * s).round() as i32;
+        }
+        let header_y = row_y + top_pad;
+        let btns_start_x = ix + iw - total_btns_w;
+
+        self.texts.push(TextRun {
+            x: ix,
+            y: header_y,
+            width: (btns_start_x - ix - (12.0 * s).round() as i32).max(80),
+            height: header_h,
+            text: label.into(),
+            style: TextStyle::UiBody,
+            align: TextAlign::Left,
+            color: TOOLBAR_ICON,
+        });
+
+        let mut bx = btns_start_x;
+        for act in actions {
+            let bw = (act.width_dp * s).round() as i32;
+            let brc = PhysicalRect::new(bx, header_y, bw as u32, header_h as u32);
+            draw_modern_button(
+                self.surface,
+                brc,
+                act.label,
+                ButtonStyle {
+                    variant: act.variant,
+                    hovered: self.hovered == Some(act.id),
+                    disabled: act.disabled,
+                },
+                self.pt,
+                self.texts,
+            );
+            if !act.disabled {
+                self.hits.push(HitItem {
+                    id: act.id,
+                    rect: brc,
+                });
+            }
+            bx += bw + btn_gap;
+        }
+
+        // 下排：不可编辑的柔和浅灰底路径预览槽 + 左侧文件夹/文档图标
+        let well_y = header_y + header_h + mid_gap;
+        let well_rc = PhysicalRect::new(ix, well_y, iw as u32, well_h as u32);
+        self.surface
+            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, PANEL_CANVAS_BG);
+        self.surface
+            .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, TOOLBAR_BORDER);
+
+        let trimmed = value.trim();
+        let is_empty = trimmed.is_empty();
+        let icon_color = if is_empty {
+            TOOLBAR_ICON_DISABLED
+        } else {
+            TEXT_HINT
+        };
+        let icon_cx = ix as f32 + 18.0 * s;
+        let icon_cy = well_y as f32 + well_h as f32 * 0.5;
+        match kind {
+            PathKind::Folder => draw_folder_icon(self.surface, icon_cx, icon_cy, s, icon_color),
+            PathKind::File => draw_file_icon(self.surface, icon_cx, icon_cy, s, icon_color),
+        }
+
+        let text_x = ix + (34.0 * s).round() as i32;
+        self.texts.push(TextRun {
+            x: text_x,
+            y: well_y,
+            width: (ix + iw - text_x - (12.0 * s).round() as i32).max(60),
+            height: well_h,
+            text: if is_empty {
+                placeholder.to_string()
+            } else {
+                trimmed.to_string()
+            },
+            style: if is_empty {
+                TextStyle::UiCaption
+            } else {
+                TextStyle::UiRegular
+            },
+            align: TextAlign::LeftEllipsis,
+            color: if is_empty { TEXT_HINT } else { TEXT_MUTED },
+        });
+
+        if divider_below {
+            self.draw_row_divider(row_y, total_h);
+        }
+        total_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,7 +393,6 @@ impl PageCtx<'_, '_> {
         let lbl_w = (140.0 * s).round() as i32;
         let (acc_w, gap) = match accessory {
             InputAccessory::None => (0, 0),
-            InputAccessory::Browse(_) => ((70.0 * s).round() as i32, (8.0 * s).round() as i32),
             InputAccessory::EyeToggle { .. } => (self.pt.dropdown_h, (8.0 * s).round() as i32),
         };
         let inp_w = (self.inner_w() - lbl_w - acc_w - gap).max(140);
@@ -276,27 +442,6 @@ impl PageCtx<'_, '_> {
 
         match accessory {
             InputAccessory::None => {}
-            InputAccessory::Browse(bid) => {
-                let brc = PhysicalRect::new(
-                    inp_rc.right() + gap,
-                    inp_rc.y,
-                    acc_w as u32,
-                    self.pt.dropdown_h as u32,
-                );
-                draw_modern_button(
-                    self.surface,
-                    brc,
-                    "浏览...",
-                    ButtonStyle {
-                        variant: ButtonVariant::Secondary,
-                        hovered: self.hovered == Some(bid),
-                        disabled: false,
-                    },
-                    self.pt,
-                    self.texts,
-                );
-                self.hits.push(HitItem { id: bid, rect: brc });
-            }
             InputAccessory::EyeToggle { visible, id } => {
                 let erc = PhysicalRect::new(
                     inp_rc.right() + gap,
@@ -619,36 +764,4 @@ pub(super) fn draw_mini_checkerboard(surface: &mut Surface<'_>, rect: PhysicalRe
         y += cell;
         row += 1;
     }
-}
-
-pub(super) fn parse_swatch_color(s: &str) -> Option<Rgba> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#') {
-        return match hex.len() {
-            6 => Some(Rgba::new(
-                u8::from_str_radix(&hex[0..2], 16).ok()?,
-                u8::from_str_radix(&hex[2..4], 16).ok()?,
-                u8::from_str_radix(&hex[4..6], 16).ok()?,
-                255,
-            )),
-            3 => Some(Rgba::new(
-                u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
-                u8::from_str_radix(&hex[1..2], 16).ok()? * 17,
-                u8::from_str_radix(&hex[2..3], 16).ok()? * 17,
-                255,
-            )),
-            _ => None,
-        };
-    }
-    let inner = t
-        .strip_prefix("rgb(")
-        .or_else(|| t.strip_prefix("RGB("))?
-        .strip_suffix(')')?;
-    let mut parts = inner.split(',').map(|p| p.trim().parse::<u8>().ok());
-    Some(Rgba::new(
-        parts.next()??,
-        parts.next()??,
-        parts.next()??,
-        255,
-    ))
 }
