@@ -109,8 +109,12 @@ pub struct AppConfig {
     pub ai_ocr_model: String,
     pub ai_ocr_api_key: String,
     pub auto_start: bool,
-    /// 检查更新源：`auto`（CNB 优先，失败降级 GitHub）/ `cnb` / `github`。
+    /// 检查更新源：`cnb` / `github`。
     pub update_source: String,
+    /// 启动时自动检查新版本并展示托盘/红点/桌面提醒（关闭后仍可手动检查更新）。
+    pub auto_check_update: bool,
+    /// 用户选择暂不提醒的版本标签（例如 `v0.4.0`）。
+    pub ignored_update_version: String,
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
     pub history_limit: usize,
@@ -145,6 +149,8 @@ impl Default for AppConfig {
             ai_ocr_api_key: String::new(),
             auto_start: false,
             update_source: "cnb".into(),
+            auto_check_update: true,
+            ignored_update_version: String::new(),
             show_shortcut_guide: true,
             default_window_snap: false,
             history_limit: 50,
@@ -342,6 +348,13 @@ impl AppConfig {
             "update_source = \"{}\"\n",
             escape_toml(&self.update_source)
         ));
+        out.push_str(&format!("auto_check_update = {}\n", self.auto_check_update));
+        if !self.ignored_update_version.trim().is_empty() {
+            out.push_str(&format!(
+                "ignored_update_version = \"{}\"\n",
+                escape_toml(&self.ignored_update_version)
+            ));
+        }
         out.push_str(&format!(
             "show_shortcut_guide = {}\n",
             self.show_shortcut_guide
@@ -554,6 +567,12 @@ impl AppConfig {
                         cfg.update_source = if s == "auto" { "cnb".into() } else { s };
                     }
                 }
+                "auto_check_update" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.auto_check_update = b;
+                    }
+                }
+                "ignored_update_version" => cfg.ignored_update_version = unescape_toml(val),
                 "ai_ocr_endpoint" => cfg.ai_ocr_endpoint = unescape_toml(val),
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
@@ -938,6 +957,8 @@ mod tests {
             ai_ocr_api_key: "sk-test-123".into(),
             auto_start: true,
             update_source: "github".into(),
+            auto_check_update: false,
+            ignored_update_version: "v0.4.0".into(),
             show_shortcut_guide: false,
             default_window_snap: true,
             history_limit: 80,

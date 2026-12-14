@@ -31,6 +31,8 @@ pub const CMD_HISTORY: usize = 1006;
 pub const CMD_SETTINGS: usize = 1007;
 pub const CMD_TOGGLE_PINS: usize = 1008;
 pub const CMD_UPDATE: usize = 1009;
+pub const CMD_IGNORE_UPDATE: usize = 1010;
+pub const CMD_DISABLE_UPDATE_NOTIFY: usize = 1011;
 pub const CMD_RECENT_COLOR_BASE: usize = 1100;
 
 pub struct TrayIcon {
@@ -125,11 +127,39 @@ impl TrayIcon {
             };
 
             if let Some(tag) = available_update {
-                let update_label: Vec<u16> = format!("● 发现新版本 {tag}（立即更新）\0")
-                    .encode_utf16()
-                    .collect();
-                let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATE, PCWSTR(update_label.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                if let Ok(update_menu) = CreatePopupMenu() {
+                    let goto_label: Vec<u16> = "前往更新页面...\0".encode_utf16().collect();
+                    let ignore_label: Vec<u16> = "暂不提醒此版本\0".encode_utf16().collect();
+                    let disable_label: Vec<u16> = "关闭自动更新提醒\0".encode_utf16().collect();
+                    let _ = AppendMenuW(
+                        update_menu,
+                        MF_STRING,
+                        CMD_UPDATE,
+                        PCWSTR(goto_label.as_ptr()),
+                    );
+                    let _ = AppendMenuW(update_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let _ = AppendMenuW(
+                        update_menu,
+                        MF_STRING,
+                        CMD_IGNORE_UPDATE,
+                        PCWSTR(ignore_label.as_ptr()),
+                    );
+                    let _ = AppendMenuW(
+                        update_menu,
+                        MF_STRING,
+                        CMD_DISABLE_UPDATE_NOTIFY,
+                        PCWSTR(disable_label.as_ptr()),
+                    );
+                    let sub_label: Vec<u16> =
+                        format!("● 发现新版本 {tag}\0").encode_utf16().collect();
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        update_menu.0 as usize,
+                        PCWSTR(sub_label.as_ptr()),
+                    );
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
             }
 
             let capture_label: Vec<u16> = format!("截图 ({capture_hotkey})\0")

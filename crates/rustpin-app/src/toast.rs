@@ -1,8 +1,8 @@
 //! 轻量级非阻塞桌面完成提示浮窗（Toast）。
 //!
 //! 替代阻塞式系统 `MessageBoxW`，在主屏右下角弹出与 RustPin 统一风格的白底圆角通知卡片：
-//! - 支持自动定时消失（4.5 秒）与鼠标悬停暂停倒计时；
-//! - 关联保存路径时，左键单击卡片即可在资源管理器中定位该文件，右键或等待超时自动关闭。
+//! - 支持自动定时消失（4.5 秒）、鼠标悬停暂停倒计时以及右上角显式关闭按钮；
+//! - 关联保存路径或动作时，左键单击卡片触发对应操作，点击关闭按钮、右键或超时即可关闭。
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -24,15 +24,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_rounded_window_region, blit_surface_with_texts, track_mouse_leave,
-    window_scale_factor, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_rounded_window_region, blit_surface_with_texts, mouse_point,
+    track_mouse_leave, window_scale_factor, CursorKind, WM_MOUSELEAVE,
 };
-use crate::icons::draw_checkmark_icon;
+use crate::icons::{draw_checkmark_icon, draw_toolbar_icon_sized};
 use crate::render::Surface;
+use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, SUCCESS_GREEN, SUCCESS_SOFT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_ICON,
-    WHITE,
+    ACCENT, SUCCESS_GREEN, SUCCESS_SOFT, TEXT_HINT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER,
+    TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
 };
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
@@ -64,7 +65,15 @@ struct ToastState {
     fonts: FontSet,
     bgra: Vec<u8>,
     hovered: bool,
+    close_hovered: bool,
     tracking: bool,
+}
+
+/// 计算通知卡片右上角关闭按钮区域（位于标题行右侧、副标题行上方，互不遮挡）。
+fn close_button_rect(width: i32, scale: f32) -> PhysicalRect {
+    let sz = (22.0 * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+    PhysicalRect::new((width - sz - margin).max(0), margin, sz as u32, sz as u32)
 }
 
 thread_local! {
@@ -125,8 +134,8 @@ fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, 
 
     let work = primary_work_area();
     let scale = window_scale_factor(HWND::default());
-    let width = (324.0 * scale).round() as i32;
-    let height = (66.0 * scale).round() as i32;
+    let width = (340.0 * scale).round() as i32;
+    let height = (68.0 * scale).round() as i32;
     let margin = (18.0 * scale).round() as i32;
     let x = work.right - width - margin;
     let y = work.bottom - height - margin;
@@ -164,6 +173,7 @@ fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, 
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
         hovered: false,
+        close_hovered: false,
         tracking: false,
     };
     ACTIVE_TOAST.with(|slot| *slot.borrow_mut() = Some(state));
@@ -211,11 +221,13 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let radius = 11.0 * s;
     let full = PhysicalRect::new(0, 0, w as u32, h as u32);
     let clickable = st.action.is_clickable();
-    let border_color = if st.hovered && clickable {
+    let action_hovered = st.hovered && !st.close_hovered && clickable;
+    let border_color = if action_hovered {
         ACCENT
     } else {
         TOOLBAR_BORDER
     };
+    let close_rect = close_button_rect(w, s);
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
@@ -253,26 +265,42 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
                 draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
             }
         }
+
+        if st.close_hovered {
+            surface.fill_rounded_rect(close_rect, 6.0 * s, TOOLBAR_HOVER);
+        }
+        let close_cx = close_rect.x as f32 + close_rect.width as f32 * 0.5;
+        let close_cy = close_rect.y as f32 + close_rect.height as f32 * 0.5;
+        let close_fg = if st.close_hovered {
+            TOOLBAR_ICON
+        } else {
+            TEXT_HINT
+        };
+        draw_toolbar_icon_sized(
+            &mut surface,
+            ToolbarAction::Cancel,
+            close_cx,
+            close_cy,
+            13.5 * s,
+            close_fg,
+        );
     }
 
     let text_x = (56.0 * s).round() as i32;
-    let text_w = (w - text_x - (14.0 * s).round() as i32).max(40);
+    let title_w = (close_rect.x - text_x - (6.0 * s).round() as i32).max(40);
+    let sub_w = (w - text_x - (14.0 * s).round() as i32).max(40);
     let title_y = (11.0 * s).round() as i32;
     let title_h = (22.0 * s).round() as i32;
-    let sub_y = (34.0 * s).round() as i32;
+    let sub_y = (35.0 * s).round() as i32;
     let sub_h = (20.0 * s).round() as i32;
 
-    let sub_color = if st.hovered && clickable {
-        ACCENT
-    } else {
-        TEXT_MUTED
-    };
+    let sub_color = if action_hovered { ACCENT } else { TEXT_MUTED };
 
     let texts = [
         TextRun {
             x: text_x,
             y: title_y,
-            width: text_w,
+            width: title_w,
             height: title_h,
             text: st.title.clone(),
             style: TextStyle::UiBodySemibold,
@@ -282,7 +310,7 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
         TextRun {
             x: text_x,
             y: sub_y,
-            width: text_w,
+            width: sub_w,
             height: sub_h,
             text: st.subtitle.clone(),
             style: TextStyle::UiCaption,
@@ -313,15 +341,25 @@ unsafe extern "system" fn toast_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let pt = mouse_point(lparam);
             ACTIVE_TOAST.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     if !st.tracking {
                         track_mouse_leave(hwnd);
                         st.tracking = true;
                     }
+                    let over_close = close_button_rect(st.width, st.scale).contains(pt);
+                    let mut dirty = false;
                     if !st.hovered {
                         st.hovered = true;
                         let _ = KillTimer(hwnd, TIMER_DISMISS);
+                        dirty = true;
+                    }
+                    if st.close_hovered != over_close {
+                        st.close_hovered = over_close;
+                        dirty = true;
+                    }
+                    if dirty {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -332,8 +370,9 @@ unsafe extern "system" fn toast_wnd_proc(
             ACTIVE_TOAST.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     st.tracking = false;
-                    if st.hovered {
+                    if st.hovered || st.close_hovered {
                         st.hovered = false;
+                        st.close_hovered = false;
                         SetTimer(hwnd, TIMER_DISMISS, 2200, None);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -342,12 +381,12 @@ unsafe extern "system" fn toast_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let clickable = ACTIVE_TOAST.with(|slot| {
+            let hand = ACTIVE_TOAST.with(|slot| {
                 slot.borrow()
                     .as_ref()
-                    .is_some_and(|st| st.action.is_clickable())
+                    .is_some_and(|st| st.close_hovered || st.action.is_clickable())
             });
-            if apply_cursor(if clickable {
+            if apply_cursor(if hand {
                 CursorKind::Hand
             } else {
                 CursorKind::Arrow
@@ -357,6 +396,16 @@ unsafe extern "system" fn toast_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            let pt = mouse_point(lparam);
+            let hit_close = ACTIVE_TOAST.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|st| close_button_rect(st.width, st.scale).contains(pt))
+            });
+            if hit_close {
+                close_toast();
+                return LRESULT(0);
+            }
             let action = ACTIVE_TOAST
                 .with(|slot| slot.borrow().as_ref().map(|st| st.action.clone()))
                 .unwrap_or(ToastAction::None);
@@ -383,5 +432,28 @@ unsafe extern "system" fn toast_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_button_fits_top_right_without_overlapping_subtitle() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let w = (340.0 * scale).round() as i32;
+            let h = (68.0 * scale).round() as i32;
+            let rc = close_button_rect(w, scale);
+            assert!(rc.x > 0 && rc.right() < w);
+            assert!(rc.y > 0 && rc.bottom() < h);
+            let sub_y = (35.0 * scale).round() as i32;
+            assert!(
+                rc.bottom() <= sub_y,
+                "close button bottom {} overlaps subtitle y {}",
+                rc.bottom(),
+                sub_y
+            );
+        }
     }
 }

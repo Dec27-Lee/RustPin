@@ -7,6 +7,7 @@ mod floating_ui;
 mod history;
 mod history_ui;
 mod icons;
+mod image_editor;
 mod logging;
 mod memory;
 mod overlay;
@@ -32,9 +33,10 @@ use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
     enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, save_png_with_dialog,
     write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration, PlatformError,
-    SingleInstance, TrayIcon, CMD_CAPTURE, CMD_EXIT, CMD_HISTORY, CMD_PIN_CLIPBOARD,
-    CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS,
-    CMD_UPDATE, HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT, CMD_HISTORY,
+    CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS,
+    CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID,
+    HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -88,6 +90,17 @@ impl AppController {
         }
     }
 
+    fn visible_available_update(&self) -> Option<String> {
+        if !self.config.auto_check_update {
+            return None;
+        }
+        let info = updater::cached_available_update()?;
+        if info.latest == self.config.ignored_update_version {
+            return None;
+        }
+        Some(info.latest)
+    }
+
     fn build_tray_tooltip(&self) -> String {
         let cap = self
             .capture_hotkey
@@ -98,8 +111,8 @@ impl AppController {
             Some(p) => format!("RustPin ({cap} / {p})"),
             None => format!("RustPin ({cap})"),
         };
-        match updater::cached_available_update() {
-            Some(info) => format!("{base} · 有新版本 {}", info.latest),
+        match self.visible_available_update() {
+            Some(latest) => format!("{base} · 有新版本 {latest}"),
             None => base,
         }
     }
@@ -148,15 +161,25 @@ impl AppController {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
+        let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
         pin::apply_pin_preferences(
             &next.pin_card_style,
             &next.pin_double_click,
             next.pin_default_topmost,
         );
         self.config = next;
+        if !self.config.auto_check_update {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_BG_UPDATE_CHECK);
+            }
+            updater::set_cached_available_update(None);
+        }
         let warning = if hotkeys_changed {
             self.rebind_hotkeys()
         } else {
+            if auto_check_changed {
+                self.refresh_tray_tooltip();
+            }
             None
         };
         (self.active_hotkeys(), warning)
@@ -512,6 +535,7 @@ fn run_app() -> Result<(), PlatformError> {
 
     info!(hotkey = %capture_label, "RustPin ready in system tray");
 
+    let auto_check_update = config.auto_check_update;
     let controller = Box::new(RefCell::new(AppController {
         hwnd,
         tray,
@@ -530,7 +554,9 @@ fn run_app() -> Result<(), PlatformError> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
         SetTimer(hwnd, TIMER_IDLE_MAINTENANCE, IDLE_MAINTENANCE_MS, None);
-        SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, BG_UPDATE_CHECK_DELAY_MS, None);
+        if auto_check_update {
+            SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, BG_UPDATE_CHECK_DELAY_MS, None);
+        }
     }
     if !unsafe { &*controller_ptr }
         .borrow()
@@ -617,7 +643,13 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_BG_UPDATE_CHECK => {
             let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
-            let source_key = controller.borrow().config.update_source.clone();
+            let (enabled, source_key) = {
+                let c = controller.borrow();
+                (c.config.auto_check_update, c.config.update_source.clone())
+            };
+            if !enabled {
+                return LRESULT(0);
+            }
             let pref = updater::UpdateSourcePref::from_key(&source_key);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
@@ -635,17 +667,37 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_BG_UPDATE_DONE => {
             if lparam.0 != 0 {
                 let res = *Box::from_raw(lparam.0 as *mut updater::UpdateCheckResult);
-                updater::sync_cached_from_check_result(&res);
-                controller.borrow().refresh_tray_tooltip();
-                settings_ui::refresh_update_badge();
-                if let updater::UpdateCheckResult::UpdateAvailable { latest, source, .. } = res {
+                let (enabled, ignored) = {
+                    let c = controller.borrow();
+                    (
+                        c.config.auto_check_update,
+                        c.config.ignored_update_version.clone(),
+                    )
+                };
+                if !enabled {
+                    return LRESULT(0);
+                }
+                if let updater::UpdateCheckResult::UpdateAvailable {
+                    ref latest, source, ..
+                } = res
+                {
+                    if *latest == ignored {
+                        return LRESULT(0);
+                    }
+                    updater::sync_cached_from_check_result(&res);
+                    controller.borrow().refresh_tray_tooltip();
+                    settings_ui::refresh_update_badge();
                     info!(latest = %latest, source = source.label(), "background update available");
                     toast::show_action_toast(
                         format!("RustPin 有新版本 {latest}"),
-                        format!("来自 {} · 点击打开设置一键更新", source.label()),
+                        format!("来自 {} · 点击前往设置，右键托盘可关闭提醒", source.label()),
                         hwnd,
                         WM_OPEN_UPDATE_SETTINGS,
                     );
+                } else {
+                    updater::sync_cached_from_check_result(&res);
+                    controller.borrow().refresh_tray_tooltip();
+                    settings_ui::refresh_update_badge();
                 }
             }
             LRESULT(0)
@@ -674,11 +726,14 @@ unsafe extern "system" fn controller_wnd_proc(
             match lparam.0 as u32 {
                 WM_LBUTTONDBLCLK => controller.borrow_mut().start_capture(),
                 WM_RBUTTONUP => {
-                    let (active, colors) = {
+                    let (active, colors, available_tag) = {
                         let c = controller.borrow();
-                        (c.active_hotkeys(), c.config.recent_colors.clone())
+                        (
+                            c.active_hotkeys(),
+                            c.config.recent_colors.clone(),
+                            c.visible_available_update(),
+                        )
                     };
-                    let available_tag = updater::cached_available_update().map(|info| info.latest);
                     TrayIcon::show_context_menu(
                         hwnd,
                         &active.capture,
@@ -747,13 +802,44 @@ unsafe extern "system" fn controller_wnd_proc(
                     };
                     let ctrl_addr = ptr as usize;
                     if let Err(err) =
-                        settings_ui::open_settings_about(&current, active, true, move |next| {
+                        settings_ui::open_settings_about(&current, active, false, move |next| {
                             let c = &*(ctrl_addr as *const RefCell<AppController>);
                             c.borrow_mut().apply_config(next)
                         })
                     {
                         error!("failed to open settings for update: {err}");
                     }
+                }
+                CMD_IGNORE_UPDATE => {
+                    if let Some(info) = updater::cached_available_update() {
+                        let mut c = controller.borrow_mut();
+                        c.config.ignored_update_version = info.latest;
+                        if let Err(err) = c.config.save() {
+                            warn!("failed to persist ignored update version: {err}");
+                        }
+                        updater::set_cached_available_update(None);
+                        toast::close_toast();
+                        c.refresh_tray_tooltip();
+                        settings_ui::sync_external_update_prefs(
+                            c.config.auto_check_update,
+                            &c.config.ignored_update_version,
+                        );
+                    }
+                }
+                CMD_DISABLE_UPDATE_NOTIFY => {
+                    let mut c = controller.borrow_mut();
+                    c.config.auto_check_update = false;
+                    if let Err(err) = c.config.save() {
+                        warn!("failed to persist auto_check_update=false: {err}");
+                    }
+                    let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
+                    updater::set_cached_available_update(None);
+                    toast::close_toast();
+                    c.refresh_tray_tooltip();
+                    settings_ui::sync_external_update_prefs(
+                        false,
+                        &c.config.ignored_update_version,
+                    );
                 }
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}

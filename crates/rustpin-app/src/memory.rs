@@ -16,6 +16,7 @@ pub fn is_fully_idle(has_active_overlay: bool) -> bool {
         && !crate::settings_ui::is_open()
         && !crate::history_ui::is_open()
         && crate::translate_ui::active_count() == 0
+        && crate::image_editor::active_count() == 0
         && !crate::stitch_ui::is_active()
         && !crate::record_ui::is_active()
 }

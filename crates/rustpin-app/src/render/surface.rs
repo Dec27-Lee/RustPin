@@ -30,6 +30,11 @@ impl<'a> Surface<'a> {
     }
 
     #[inline]
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        self.bgra
+    }
+
+    #[inline]
     pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, c: Rgba, alpha_scale: f32) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;

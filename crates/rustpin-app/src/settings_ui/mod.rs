@@ -60,8 +60,8 @@ use crate::theme::{
 };
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
-    sync_cached_from_check_result, DownloadProgress, UpdateCheckResult, UpdateSource,
-    UpdateSourcePref,
+    set_cached_available_update, sync_cached_from_check_result, DownloadProgress,
+    UpdateCheckResult, UpdateSource, UpdateSourcePref,
 };
 
 use self::controls::{draw_overlay_layer, OverlaySnapshot, PageCtx};
@@ -269,6 +269,7 @@ pub(super) enum ControlId {
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
+    CheckAutoCheckUpdate,
     Dropdown(DropdownId),
     DropdownOption(DropdownId, usize),
     Input(InputId),
@@ -398,20 +399,46 @@ pub fn refresh_update_badge() {
         let mut guard = slot.borrow_mut();
         let st = guard.as_mut()?;
         if !st.update_checking && !st.update_installing {
-            if let Some(info) = cached {
-                st.update_available = Some((info.latest.clone(), info.source));
-                if st.update_status.is_none() {
-                    st.update_status = Some((
-                        true,
-                        format!(
-                            "发现新版本 {}（{}），点击左侧按钮一键更新",
-                            info.latest,
-                            info.source.label()
-                        ),
-                        Some(info.url),
-                    ));
+            if st.config.auto_check_update {
+                if let Some(info) = cached {
+                    st.update_available = Some((info.latest.clone(), info.source));
+                    if st.update_status.is_none() {
+                        st.update_status = Some((
+                            true,
+                            format!(
+                                "发现新版本 {}（{}），点击左侧按钮一键更新",
+                                info.latest,
+                                info.source.label()
+                            ),
+                            Some(info.url),
+                        ));
+                    }
+                } else {
+                    st.update_available = None;
                 }
+            } else {
+                st.update_available = None;
             }
+        }
+        Some(st.hwnd)
+    });
+    if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// 当用户在托盘菜单中忽略或关闭更新提醒时，若设置窗口已打开则同步刷新配置与红点。
+pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str) {
+    let hwnd_opt = SETTINGS_WIN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        st.config.auto_check_update = auto_check_update;
+        st.config.ignored_update_version = ignored_version.to_string();
+        if !st.update_checking && !st.update_installing {
+            st.update_available = None;
+            st.update_status = None;
         }
         Some(st.hwnd)
     });
@@ -644,7 +671,15 @@ fn sync_cached_update_into_state(st: &mut SettingsState) {
     if st.update_checking || st.update_installing {
         return;
     }
+    if !st.config.auto_check_update {
+        st.update_available = None;
+        return;
+    }
     if let Some(info) = cached_available_update() {
+        if info.latest == st.config.ignored_update_version {
+            st.update_available = None;
+            return;
+        }
         st.update_available = Some((info.latest.clone(), info.source));
         if st.update_status.is_none() {
             st.update_status = Some((
@@ -829,7 +864,8 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         let nav_gap = (6.0 * s).round() as i32;
         let nav_w = (side_w - nav_pad * 2).max(60);
         let mut ny = (16.0 * s).round() as i32;
-        let has_update_badge = st.update_available.is_some() || cached_available_update().is_some();
+        let has_update_badge = st.config.auto_check_update
+            && (st.update_available.is_some() || cached_available_update().is_some());
         for tab in SettingsTab::ALL {
             let rect = PhysicalRect::new(nav_pad, ny, nav_w as u32, nav_h as u32);
             let active = st.tab == tab;
@@ -1365,6 +1401,27 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.config.ocr_fallback_windows = !st.config.ocr_fallback_windows;
                             persist_config(st, "设置已自动保存", false);
+                        }
+                        Some((ControlId::CheckAutoCheckUpdate, _)) => {
+                            st.open_dropdown = None;
+                            st.config.auto_check_update = !st.config.auto_check_update;
+                            if st.config.auto_check_update {
+                                st.config.ignored_update_version.clear();
+                                persist_config(st, "已开启自动更新提醒", false);
+                            } else {
+                                set_cached_available_update(None);
+                                if !st.update_checking && !st.update_installing {
+                                    st.update_available = None;
+                                    st.update_status = None;
+                                }
+                                crate::toast::close_toast();
+                                persist_config(
+                                    st,
+                                    "已关闭自动更新提醒（仍可随时手动检查更新）",
+                                    false,
+                                );
+                            }
+                            notify_controller_update_state();
                         }
                         Some((ControlId::ToggleAiKeyVisibility, _)) => {
                             st.open_dropdown = None;

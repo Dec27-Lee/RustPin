@@ -1480,7 +1480,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     let s = ctx.scale();
     let ix = ctx.inner_x();
 
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 6;
+    let card_h = pt.card_pad_y * 2 + pt.row_h * 7;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
@@ -1519,6 +1519,16 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             .map(|(_, label)| *label)
             .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1),
         DropdownId::UpdateSource,
+        true,
+    );
+    ry += pt.row_h;
+
+    ctx.checkbox_row(
+        ry,
+        "自动检查新版本并提醒（托盘提示、红点与弹窗）",
+        false,
+        view.config.auto_check_update,
+        ControlId::CheckAutoCheckUpdate,
         true,
     );
     ry += pt.row_h;
