@@ -233,4 +233,4 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
 ## License
 
-本项目基于 [MIT License](https://opensource.org/licenses/MIT) 开源，欢迎提交 Issue 与 Pull Request！
+本项目基于 [MIT License](https://opensource.org/licenses/MIT) 开源，欢迎提交 Issue 与 Pull Request，参与贡献前请先阅读 [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md)！

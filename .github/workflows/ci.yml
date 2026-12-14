@@ -2,10 +2,15 @@ name: CI & Release Build
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, dev, "release/**" ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ main ]
+    branches: [ dev, main, "release/**" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # main / release/** 与发版 Tag 不取消以保障发版门禁；dev 与 PR 连续推送时立即取消过期运行
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,7 +70,7 @@ jobs:
             dist/rustpin.exe.sha256
 
       - name: Sync Git branch/tag to CNB
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         shell: pwsh
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}

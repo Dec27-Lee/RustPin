@@ -1,0 +1,48 @@
+name: 💬 使用咨询与其他反馈
+description: 配置疑问、OCR 引擎接入咨询、方案讨论或其他反馈
+title: "[Question] "
+labels: ["question"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交咨询前，建议先查阅 [README 常见问题（FAQ）](https://github.com/just4pepsi/RustPin#常见问题faq) 与 [OCR 引擎配置指南](https://github.com/just4pepsi/RustPin#ocr-引擎配置指南)。
+
+        **请勿在内容中包含 API Key、密码或个人隐私信息。**
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已查阅 README / FAQ 并搜索过现有 Issues，未找到重复问题
+          required: true
+        - label: 我已移除或脱敏内容中的 API Key、密码和个人隐私信息
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: RustPin 版本（可选）
+      placeholder: "例如：v0.3.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: content
+    attributes:
+      label: 咨询或反馈内容
+      description: 请清晰描述你的使用疑问、配置场景或讨论主题
+      placeholder: 请描述你的问题、已尝试过的配置步骤或想法
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他补充
+      description: 如有相关截图、脱敏配置片段或背景信息，可在此补充
+      placeholder: 可选
+    validations:
+      required: false

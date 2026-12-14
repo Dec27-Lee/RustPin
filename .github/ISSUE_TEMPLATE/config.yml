@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 常见问题（FAQ）与快捷键速查
+    url: https://github.com/just4pepsi/RustPin#常见问题faq
+    about: 提 Issue 前建议先查阅常见配置、权限隔离、快捷键与日志位置说明
+  - name: 📦 最新版本下载与更新日志（GitHub Releases）
+    url: https://github.com/just4pepsi/RustPin/releases
+    about: 请先确认问题是否已在最新版本中修复
+  - name: 🚀 CNB 国内高速镜像发布页
+    url: https://cnb.cool/rustpin.cnb/RustPin/-/releases
+    about: 国内网络环境下可从 CNB 快速下载单文件便携版与 SHA-256 校验文件
+  - name: 💬 RustPin 微信交流群
+    url: https://github.com/just4pepsi/RustPin#rustpin-交流
+    about: 日常使用交流与轻量答疑可扫码加群（Bug 与需求仍建议走 Issue 便于追踪）

@@ -1,0 +1,120 @@
+name: PR Check
+
+# 轻量、零密钥、确定性的 PR 规范门禁：
+# 仅通过只读事件载荷校验目标分支、Conventional Commits 标题与描述完整性，不检出 PR 代码。
+on:
+  pull_request:
+    branches: [ dev, main, "release/**" ]
+    types: [ opened, edited, synchronize, reopened, ready_for_review ]
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-hygiene:
+    name: PR Branch, Title & Template Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR metadata
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const baseRef = pr.base.ref;
+            const headRef = pr.head.ref;
+            const sameRepo = pr.head.repo && pr.head.repo.full_name === pr.base.repo.full_name;
+            const author = pr.user?.login || '';
+            const title = (pr.title || '').trim();
+            const rawBody = (pr.body || '').replace(/\r\n/g, '\n');
+            const errors = [];
+
+            // 1. 双分支模型保护：仅允许同仓库 dev / release/* / hotfix/* 合入 main
+            if (baseRef === 'main') {
+              const allowedMainHead =
+                sameRepo &&
+                (headRef === 'dev' || /^release\/.+/.test(headRef) || /^hotfix\/.+/.test(headRef));
+              if (!allowedMainHead) {
+                errors.push(
+                  `目标分支错误：当前 PR 指向 \`main\`（源分支 \`${headRef}\`）。\n` +
+                  `  RustPin 采用 dev/main 双分支模型，日常开发与外部贡献 PR 请统一提向 \`dev\` 分支。\n` +
+                  `  请点击 PR 页面顶部右上角 Edit，将 base 分支修改为 \`dev\`（详见 CONTRIBUTING.md）。`
+                );
+              }
+            }
+
+            // 2. PR 标题 Conventional Commits 校验（与 rustpin-commit 规范一致）
+            const isSyncPr =
+              sameRepo &&
+              (
+                (baseRef === 'main' && (headRef === 'dev' || /^release\//.test(headRef))) ||
+                (baseRef === 'dev' && headRef === 'main')
+              );
+            const isDependabot = author === 'dependabot[bot]';
+            const conventionalRe =
+              /^(feat|fix|perf|refactor|style|docs|test|ci|build|chore)(\([a-z0-9._/-]+\))?!?: \S/;
+            const syncTitleRe = /^(Merge\b|Release\b)/i;
+
+            if (!isDependabot && !conventionalRe.test(title) && !(isSyncPr && syncTitleRe.test(title))) {
+              errors.push(
+                `PR 标题不符合 Conventional Commits 规范：\`${title}\`\n` +
+                `  格式要求：<type>[(scope)]: <中文简明摘要>（英文小写前缀 + 半角冒号空格）\n` +
+                `  允许 type：feat | fix | perf | refactor | style | docs | test | ci | build | chore\n` +
+                `  推荐 scope：capture | canvas | pin | ocr | stitch | record | settings | updater | platform | release | ci | docs\n` +
+                `  正确示例：fix(stitch): 修复自动滚动长截图拼接残影`
+              );
+            } else if (/[。.]$/.test(title)) {
+              core.warning('建议 PR 标题末尾不加句号，以保持提交历史简洁一致。');
+            }
+
+            // 3. PR 描述完整性检查（Draft 阶段仅提示，Ready for review 时强校验）
+            const strippedBody = rawBody
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .trim();
+            const hasCheckedItem = /- \[[xX]\]/.test(strippedBody);
+            const hasUneditedSizePlaceholder = /约 ___ KB -> ___ KB/.test(strippedBody);
+            const changeSectionMatch = strippedBody.match(
+              /^##\s+变更内容\s*\n([\s\S]*?)(?=\n##\s+|$)/m
+            );
+            const changeContent = (changeSectionMatch?.[1] || '')
+              .replace(/^-\s*$/gm, '')
+              .trim();
+            const looksUntouchedTemplate =
+              hasUneditedSizePlaceholder && !hasCheckedItem && changeSectionMatch && !changeContent;
+
+            if (!isSyncPr && !isDependabot) {
+              if (strippedBody.length < 15) {
+                const msg =
+                  'PR 描述为空或内容过短：请按 `.github/pull_request_template.md` 说明变更背景、改动点与本地验证结果。';
+                if (pr.draft) {
+                  core.notice(`Draft PR 提示：${msg}`);
+                } else {
+                  errors.push(msg);
+                }
+              } else if (looksUntouchedTemplate) {
+                const msg =
+                  '检测到 PR 描述仍为未填写的默认模板：请补充变更内容，并如实勾选本地验证证据与安全确认清单。';
+                if (pr.draft) {
+                  core.notice(`Draft PR 提示：${msg}`);
+                } else {
+                  errors.push(msg);
+                }
+              } else if (!hasCheckedItem) {
+                core.warning(
+                  'PR 描述中尚未勾选任何验证或安全确认清单项；进入正式评审前请补齐验证证据（fmt / clippy / test）。'
+                );
+              }
+            }
+
+            if (errors.length > 0) {
+              for (const err of errors) {
+                core.error(err);
+              }
+              core.setFailed(`PR 规范检查未通过（共 ${errors.length} 项），请根据上方提示修正。`);
+              return;
+            }
+
+            core.info('PR 分支、标题与描述基础规范检查通过。');

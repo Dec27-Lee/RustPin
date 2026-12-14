@@ -1,0 +1,18 @@
+# 高风险与核心边界路径的最终审核责任人。
+# 在分支保护中启用「Require review from Code Owners」后，
+# 改动以下路径的 PR 需由 @just4pepsi 批准后方可合并；常规业务模块不在此强锁。
+
+# 工作流、规范、发版与构建基线
+/.github/                           @just4pepsi
+/scripts/                           @just4pepsi
+/CONTRIBUTING.md                    @just4pepsi
+/Cargo.toml                         @just4pepsi
+/Cargo.lock                         @just4pepsi
+/rustfmt.toml                       @just4pepsi
+
+# 嵌入式清单、系统底层与高风险核心模块
+/assets/                            @just4pepsi
+/crates/rustpin-core/               @just4pepsi
+/crates/rustpin-platform/           @just4pepsi
+/crates/rustpin-app/src/updater.rs  @just4pepsi
+/crates/rustpin-app/src/config.rs   @just4pepsi
