@@ -75,20 +75,21 @@ jobs:
               .replace(/<!--[\s\S]*?-->/g, '')
               .trim();
             const hasCheckedItem = /- \[[xX]\]/.test(strippedBody);
-            const hasUneditedSizePlaceholder = /约 ___ KB -> ___ KB/.test(strippedBody);
             const changeSectionMatch = strippedBody.match(
-              /^##\s+变更内容\s*\n([\s\S]*?)(?=\n##\s+|$)/m
+              /^##\s+变更说明\s*\n([\s\S]*?)(?=\n##\s+|$)/m
             );
             const changeContent = (changeSectionMatch?.[1] || '')
-              .replace(/^-\s*$/gm, '')
+              .replace(/^\s*-\s*关联\s*Issue：.*$/gm, '')
+              .replace(/^\s*-\s*改动内容：\s*$/gm, '')
+              .replace(/^\s*-\s*$/gm, '')
               .trim();
             const looksUntouchedTemplate =
-              hasUneditedSizePlaceholder && !hasCheckedItem && changeSectionMatch && !changeContent;
+              Boolean(changeSectionMatch) && !changeContent && !hasCheckedItem;
 
             if (!isSyncPr && !isDependabot) {
               if (strippedBody.length < 15) {
                 const msg =
-                  'PR 描述为空或内容过短：请按 `.github/pull_request_template.md` 说明变更背景、改动点与本地验证结果。';
+                  'PR 描述为空或内容过短：请按 `.github/pull_request_template.md` 说明改动内容与本地验证结果。';
                 if (pr.draft) {
                   core.notice(`Draft PR 提示：${msg}`);
                 } else {
@@ -96,7 +97,7 @@ jobs:
                 }
               } else if (looksUntouchedTemplate) {
                 const msg =
-                  '检测到 PR 描述仍为未填写的默认模板：请补充变更内容，并如实勾选本地验证证据与安全确认清单。';
+                  '检测到 PR 描述仍为未填写的默认模板：请补充改动内容，并如实勾选本地验证结果。';
                 if (pr.draft) {
                   core.notice(`Draft PR 提示：${msg}`);
                 } else {
@@ -104,7 +105,7 @@ jobs:
                 }
               } else if (!hasCheckedItem) {
                 core.warning(
-                  'PR 描述中尚未勾选任何验证或安全确认清单项；进入正式评审前请补齐验证证据（fmt / clippy / test）。'
+                  'PR 描述中尚未勾选任何验证项；进入正式评审前请确认 fmt / clippy / test 已通过。'
                 );
               }
             }

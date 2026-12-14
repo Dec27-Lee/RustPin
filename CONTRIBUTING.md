@@ -40,18 +40,11 @@ feat/* / fix/* -> dev -> release/vX.Y.Z -> main -> tag(vX.Y.Z) -> 回流 dev
 
 ### 提交 Issue 必备要求
 
-1. **先查文档与历史 Issue**：提交前请先查阅 [README 常见问题（FAQ）](README.md#常见问题faq) 并搜索现有 Issues（含已关闭），避免重复提交。
-2. **Bug 反馈提供可定位上下文**：
-   - 必须写明 **RustPin 版本号**（或源码 commit）、**Windows 系统版本（`winver`）** 以及 **显示器数量 / 分辨率 / DPI 缩放 / HDR 状态**。
-   - 尽量给出**最小可复现步骤**，并明确区分**期望行为**与**实际行为**（粘贴完整错误文案，不要只写“报错了”）。
-   - 如发生异常，请附 `%APPDATA%\RustPin\error.log` 中相关日志片段（可在 **设置中心 → 系统 / 关于 → 打开配置目录** 一键直达）。
-3. **功能建议聚焦场景与验收**：
-   - 重点写清**使用场景、当前痛点、期望交互与可验证的验收标准**，而非直接限定内部实现。
-   - 请兼顾 RustPin 的**单文件 ~1 MB 级轻量定位**，如需求可能引入较大体积或外部依赖，请在表单中说明权衡。
-4. **严格脱敏（隐私与安全红线）**：
-   - **严禁提交** AI OCR API Key、代理密码、个人隐私截图或未经脱敏的 `%APPDATA%\RustPin\config.toml` 与日志。
-5. **自动分类与信息缺失标记**：
-   - 仓库的 `Issue Triage` 工作流会根据所选功能模块自动添加 `area:*` 标签；若缺少版本、环境或复现步骤，将自动标记 `status: needs-info` 或 `status: needs-reproduction`，请按提示补充以便维护者跟进。
+1. **先查重与 FAQ**：提交前先查阅 [README 常见问题（FAQ）](README.md#常见问题faq) 并搜索现有 Issues，避免重复。
+2. **Bug 反馈提供定位要素**：填写 **RustPin 版本 + Windows 版本**（涉及多屏/DPI/HDR 或特定 OCR 引擎时一并注明）、简明复现步骤与现象；必要时附 `%APPDATA%\RustPin\error.log` 片段或截图。
+3. **功能建议说清场景**：说明**使用场景、当前痛点与期望交互**，并兼顾 RustPin **~1 MB 单文件轻量定位**。
+4. **隐私脱敏**：**严禁提交** AI OCR API Key、代理密码或未经打码的个人隐私截图/日志。
+5. **自动打标**：提交后 `Issue Triage` 会自动按所属模块打 `area:*` 标签；缺少关键环境或复现信息时会标记 `status: needs-info` / `status: needs-reproduction`。
 
 ### 社区认领 Issue（防重复开发）
 
