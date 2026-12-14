@@ -1,8 +1,8 @@
 //! 图像编辑器自绘渲染与布局命中计算。
 //!
 //! 视觉布局严格对齐轻量现代图像编辑窗口风格：
-//! - 顶部白底自定义标题栏：左侧品牌徽标与「图像编辑（空格键切换编辑/拖动模式）」，右侧置顶图钉、最小化、关闭；
-//! - 中央圆角点阵画布视口：高质量抗锯齿缩放渲染原图与实时矢量标注，支持红色半透明虚线条带裁切（附居中悬浮白色「裁剪」胶囊按钮）与框选裁剪；
+//! - 顶部白底自定义标题栏：左侧品牌徽标与「图像编辑」，右侧置顶图钉、最小化、关闭；
+//! - 中央圆角点阵画布视口：未选中工具时直接拖拽平移与滚轮缩放；选中条带裁切/框选裁剪/矢量标注图标即进入对应编辑态；
 //! - 底部状态与工具栏：左侧显示实时缩放比例与像素尺寸，右侧集成条带裁切、框选裁剪、矢量标注、撤销/重做与贴图/保存/复制。
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
@@ -25,7 +25,7 @@ use crate::theme::{
     TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
-use super::state::{EditorMode, EditorTool, ImageEditorDoc, StripOrientation};
+use super::state::{EditorTool, ImageEditorDoc, StripAxisMode, StripOrientation};
 
 const CANVAS_BG: Rgba = Rgba::new(0xF7, 0xF8, 0xFA, 0xFF);
 const CANVAS_DOT: Rgba = Rgba::new(0xD8, 0xDC, 0xE4, 0xFF);
@@ -40,7 +40,6 @@ pub enum EditorControl {
     Minimize,
     Close,
     ZoomReset,
-    ToggleMode,
     Tool(EditorTool),
     Undo,
     Redo,
@@ -57,6 +56,9 @@ pub enum EditorControl {
     StyleTextBold,
     StyleSizeMinus,
     StyleSizePlus,
+    StyleStripAuto,
+    StyleStripRow,
+    StyleStripColumn,
 }
 
 impl EditorControl {
@@ -73,9 +75,8 @@ impl EditorControl {
             Self::Minimize => Some(("最小化", &[])),
             Self::Close => Some(("关闭", &["Esc"])),
             Self::ZoomReset => Some(("切换适应窗口 / 100%", &["Ctrl+0"])),
-            Self::ToggleMode => Some(("切换编辑 / 拖动模式", &["Space"])),
-            Self::Tool(EditorTool::StripCut) => Some(("条带裁切（拖选删减条带）", &[])),
-            Self::Tool(EditorTool::RectCrop) => Some(("框选裁剪", &[])),
+            Self::Tool(EditorTool::StripCut) => Some(("条带裁切（再次点击切回拖动）", &[])),
+            Self::Tool(EditorTool::RectCrop) => Some(("框选裁剪（再次点击切回拖动）", &[])),
             Self::Tool(EditorTool::Annotate(ToolKind::Shape)) => Some(("图形标注", &[])),
             Self::Tool(EditorTool::Annotate(ToolKind::Arrow)) => Some(("箭头", &[])),
             Self::Tool(EditorTool::Annotate(ToolKind::Pen)) => Some(("画笔", &[])),
@@ -96,6 +97,9 @@ impl EditorControl {
             Self::StyleTextBold => Some(("加粗", &[])),
             Self::StyleSizeMinus => Some(("减小粗细 / 字号", &[])),
             Self::StyleSizePlus => Some(("增大粗细 / 字号", &[])),
+            Self::StyleStripAuto => Some(("自动按拖拽方向裁切行或列", &[])),
+            Self::StyleStripRow => Some(("锁定裁剪行（删减横向整行）", &[])),
+            Self::StyleStripColumn => Some(("锁定裁剪列（删减纵向整列）", &[])),
             Self::ConfirmCut | Self::StyleColor(_) | Self::Tool(EditorTool::Annotate(_)) => None,
         }
     }
@@ -219,27 +223,13 @@ impl EditorLayout {
             }
         }
 
-        // 若左侧宽度充裕，在尺寸文本后补充当前模式切换胶囊（点击等价按空格键）
-        let dim_text = format!("尺寸: {} x {}", doc.width(), doc.height());
-        let dim_x = pad_x + zoom_w + (8.0 * s).round() as i32;
-        let dim_w = measure_text_width(&dim_text, TextStyle::UiRegular, s).ceil() as i32 + 4;
-        let mode_x = dim_x + dim_w + (10.0 * s).round() as i32;
-        let mode_w = (68.0 * s).round() as i32;
-        let toolbar_left = width - pad_x - bar_w;
-        if mode_x + mode_w + (10.0 * s).round() as i32 <= toolbar_left {
-            let mh = (22.0 * s).round() as i32;
-            let my = footer_y + (footer_h - mh) / 2;
-            hits.push(ControlHit {
-                id: EditorControl::ToggleMode,
-                rect: PhysicalRect::new(mode_x, my, mode_w as u32, mh as u32),
-            });
-        }
-
-        // 4. 若当前处于标注工具态，在画布底部居中排布悬浮二级样式胶囊条
-        let style_bar_rect = if let EditorTool::Annotate(kind) = doc.tool {
-            Some(layout_annotation_style_bar(canvas_rect, s, kind, &mut hits))
-        } else {
-            None
+        // 4. 仅当工具栏选中了需要二级选项的工具时，在画布底部居中排布悬浮胶囊条
+        let style_bar_rect = match doc.active_tool {
+            Some(EditorTool::StripCut) => Some(layout_strip_axis_bar(canvas_rect, s, &mut hits)),
+            Some(EditorTool::Annotate(kind)) => {
+                Some(layout_annotation_style_bar(canvas_rect, s, kind, &mut hits))
+            }
+            Some(EditorTool::RectCrop) | None => None,
         };
 
         // 5. 若存在待确认的条带裁切 / 框选裁剪，追加居中悬浮「裁剪」按钮（最高命中优先级）
@@ -275,6 +265,37 @@ impl EditorLayout {
     pub fn is_titlebar_drag_area(&self, pt: PhysicalPoint) -> bool {
         pt.y >= 0 && pt.y < self.title_h && self.hit_test(pt).is_none()
     }
+}
+
+fn layout_strip_axis_bar(
+    canvas_rect: PhysicalRect,
+    s: f32,
+    hits: &mut Vec<ControlHit>,
+) -> PhysicalRect {
+    let pill_h = (34.0 * s).round() as i32;
+    let pad_x = (8.0 * s).round() as i32;
+    let btn_h = (24.0 * s).round() as i32;
+    let gap = (4.0 * s).round() as i32;
+    let w_auto = (46.0 * s).round() as i32;
+    let w_axis = (56.0 * s).round() as i32;
+    let pill_w = pad_x * 2 + w_auto + w_axis * 2 + gap * 2;
+    let px = canvas_rect.x + (canvas_rect.width as i32 - pill_w) / 2;
+    let py = (canvas_rect.bottom() - pill_h - (12.0 * s).round() as i32).max(canvas_rect.y + 8);
+    let by = py + (pill_h - btn_h) / 2;
+
+    let mut cx = px + pad_x;
+    for (id, bw) in [
+        (EditorControl::StyleStripAuto, w_auto),
+        (EditorControl::StyleStripRow, w_axis),
+        (EditorControl::StyleStripColumn, w_axis),
+    ] {
+        hits.push(ControlHit {
+            id,
+            rect: PhysicalRect::new(cx, by, bw as u32, btn_h as u32),
+        });
+        cx += bw + gap;
+    }
+    PhysicalRect::new(px, py, pill_w as u32, pill_h as u32)
 }
 
 fn layout_annotation_style_bar(
@@ -386,33 +407,31 @@ pub struct CompositeCache {
 }
 
 impl CompositeCache {
+    /// 返回 `(像素切片, 缓冲宽度, 缓冲高度, 缓冲左上角在原图中的偏移)`。
     fn ensure<'a>(
         &'a mut self,
         doc: &'a ImageEditorDoc,
         vis_src: PhysicalRect,
-    ) -> (&'a [u8], usize, PhysicalPoint) {
+    ) -> (&'a [u8], usize, usize, PhysicalPoint) {
         if !doc.canvas.has_renderables() {
             return (
                 &doc.frame.bgra,
                 doc.width() as usize,
+                doc.height() as usize,
                 PhysicalPoint::new(0, 0),
             );
         }
         let fp = doc.canvas.render_fingerprint();
+        let vw = vis_src.width as usize;
+        let vh = vis_src.height as usize;
         if self.frame_epoch == doc.frame_epoch
             && self.canvas_fp == fp
             && self.src_rect == vis_src
-            && self.bgra.len() == vis_src.width as usize * vis_src.height as usize * 4
+            && self.bgra.len() == vw * vh * 4
         {
-            return (
-                &self.bgra,
-                vis_src.width as usize,
-                PhysicalPoint::new(vis_src.x, vis_src.y),
-            );
+            return (&self.bgra, vw, vh, PhysicalPoint::new(vis_src.x, vis_src.y));
         }
 
-        let vw = vis_src.width as usize;
-        let vh = vis_src.height as usize;
         let byte_len = vw * vh * 4;
         if self.bgra.len() != byte_len {
             self.bgra.resize(byte_len, 0);
@@ -437,7 +456,7 @@ impl CompositeCache {
         self.frame_epoch = doc.frame_epoch;
         self.canvas_fp = fp;
         self.src_rect = vis_src;
-        (&self.bgra, vw, origin)
+        (&self.bgra, vw, vh, origin)
     }
 }
 
@@ -549,9 +568,25 @@ pub fn render_editor_window(
             });
         }
 
-        // 6. 悬浮二级标注样式条（仅在标注工具激活时呈现）
-        if let (Some(bar_rc), EditorTool::Annotate(kind)) = (layout.style_bar_rect, doc.tool) {
-            draw_annotation_style_bar(&mut surface, bar_rc, layout, doc, kind, hovered, &mut texts);
+        // 6. 悬浮二级选项条（选中条带裁切或标注工具时展示）
+        if let Some(bar_rc) = layout.style_bar_rect {
+            match doc.active_tool {
+                Some(EditorTool::StripCut) => {
+                    draw_strip_axis_bar(&mut surface, bar_rc, layout, doc, hovered, &mut texts);
+                }
+                Some(EditorTool::Annotate(kind)) => {
+                    draw_annotation_style_bar(
+                        &mut surface,
+                        bar_rc,
+                        layout,
+                        doc,
+                        kind,
+                        hovered,
+                        &mut texts,
+                    );
+                }
+                Some(EditorTool::RectCrop) | None => {}
+            }
         }
 
         // 7. 顶部自定义白底标题栏
@@ -572,7 +607,7 @@ pub fn render_editor_window(
             y: 0,
             width: (title_right - title_x).max(60),
             height: layout.title_h,
-            text: "图像编辑（空格键切换编辑/拖动模式）".into(),
+            text: "图像编辑".into(),
             style: TextStyle::UiBodySemibold,
             align: TextAlign::LeftEllipsis,
             color: TOOLBAR_ICON,
@@ -618,8 +653,8 @@ pub fn render_editor_window(
             surface.fill_rect(dx, div_y, 1, div_h, TOOLBAR_BORDER);
         }
 
-        // 9. 绘制顶部窗口按钮、模式徽标与底部全部图标按钮
-        draw_chrome_and_toolbar_buttons(&mut surface, layout, doc, topmost, hovered, &mut texts);
+        // 9. 绘制顶部窗口按钮与底部全部图标按钮
+        draw_chrome_and_toolbar_buttons(&mut surface, layout, doc, topmost, hovered);
 
         // 10. 无边框窗口细外边框（浅色桌面下边界更利落）
         surface.stroke_rounded_rect(
@@ -739,9 +774,9 @@ fn blit_viewport_image(
         (src_y1 - src_y0) as u32,
     );
 
-    let (src_bgra, src_stride_px, src_origin) = cache.ensure(doc, vis_src);
-    let max_lx = (vis_src.width as i32 - 1).max(0);
-    let max_ly = (vis_src.height as i32 - 1).max(0);
+    let (src_bgra, src_w, src_h, src_origin) = cache.ensure(doc, vis_src);
+    let max_lx = (src_w as i32 - 1).max(0);
+    let max_ly = (src_h as i32 - 1).max(0);
     let surf_w = surface.width();
     let dst_buf = surface.pixels_mut();
 
@@ -751,19 +786,19 @@ fn blit_viewport_image(
         let iy_base = sy.round() as i32;
         for py in dst_y0..dst_y1 {
             let gy = py - iy_base;
-            if gy < src_origin.y || gy >= src_origin.y + vis_src.height as i32 {
+            if gy < src_origin.y || gy >= src_origin.y + src_h as i32 {
                 continue;
             }
             let ly = (gy - src_origin.y) as usize;
             let gx0 = (dst_x0 - ix_base).max(src_origin.x);
-            let gx1 = (dst_x1 - ix_base).min(src_origin.x + vis_src.width as i32);
+            let gx1 = (dst_x1 - ix_base).min(src_origin.x + src_w as i32);
             if gx1 <= gx0 {
                 continue;
             }
             let lx0 = (gx0 - src_origin.x) as usize;
             let px0 = (gx0 + ix_base) as usize;
             let count = (gx1 - gx0) as usize * 4;
-            let s_off = (ly * src_stride_px + lx0) * 4;
+            let s_off = (ly * src_w + lx0) * 4;
             let d_off = (py as usize * surf_w + px0) * 4;
             if s_off + count <= src_bgra.len() && d_off + count <= dst_buf.len() {
                 dst_buf[d_off..d_off + count].copy_from_slice(&src_bgra[s_off..s_off + count]);
@@ -779,8 +814,8 @@ fn blit_viewport_image(
             let cy = (py as f32 + 0.5 - sy) * inv_zoom - src_origin.y as f32;
             let y_a = (cy - half_span).floor().clamp(0.0, max_ly as f32) as usize;
             let y_b = (cy + half_span).floor().clamp(0.0, max_ly as f32) as usize;
-            let row_a = y_a * src_stride_px * 4;
-            let row_b = y_b * src_stride_px * 4;
+            let row_a = y_a * src_w * 4;
+            let row_b = y_b * src_w * 4;
             let dst_row = py as usize * surf_w * 4;
 
             for px in dst_x0..dst_x1 {
@@ -813,12 +848,62 @@ fn blit_viewport_image(
                 dst_buf[d + 3] = 255;
             }
         }
+    } else if zoom < 2.2 {
+        // 中等放大（100%–220%）：双线性平滑插值，避免文字边缘锯齿抖动
+        for py in dst_y0..dst_y1 {
+            let fy = ((py as f32 + 0.5 - sy) * inv_zoom - 0.5 - src_origin.y as f32)
+                .clamp(0.0, max_ly as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(max_ly as usize);
+            let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+            let iwy = 256 - wy;
+            let row0 = y0 * src_w * 4;
+            let row1 = y1 * src_w * 4;
+            let d_row = py as usize * surf_w * 4;
+
+            for px in dst_x0..dst_x1 {
+                let fx = ((px as f32 + 0.5 - sx) * inv_zoom - 0.5 - src_origin.x as f32)
+                    .clamp(0.0, max_lx as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(max_lx as usize);
+                let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+                let iwx = 256 - wx;
+                let w00 = iwx * iwy;
+                let w10 = wx * iwy;
+                let w01 = iwx * wy;
+                let w11 = wx * wy;
+                let p00 = row0 + x0 * 4;
+                let p10 = row0 + x1 * 4;
+                let p01 = row1 + x0 * 4;
+                let p11 = row1 + x1 * 4;
+                let d = d_row + px as usize * 4;
+                dst_buf[d] = ((src_bgra[p00] as u32 * w00
+                    + src_bgra[p10] as u32 * w10
+                    + src_bgra[p01] as u32 * w01
+                    + src_bgra[p11] as u32 * w11
+                    + 32_768)
+                    >> 16) as u8;
+                dst_buf[d + 1] = ((src_bgra[p00 + 1] as u32 * w00
+                    + src_bgra[p10 + 1] as u32 * w10
+                    + src_bgra[p01 + 1] as u32 * w01
+                    + src_bgra[p11 + 1] as u32 * w11
+                    + 32_768)
+                    >> 16) as u8;
+                dst_buf[d + 2] = ((src_bgra[p00 + 2] as u32 * w00
+                    + src_bgra[p10 + 2] as u32 * w10
+                    + src_bgra[p01 + 2] as u32 * w01
+                    + src_bgra[p11 + 2] as u32 * w11
+                    + 32_768)
+                    >> 16) as u8;
+                dst_buf[d + 3] = 255;
+            }
+        }
     } else {
-        // 放大视图：高倍率保留利落像素边界，便于精确裁剪与标注对齐
+        // 高倍放大（>= 220%）：保留清晰像素边界，便于像素级对齐
         for py in dst_y0..dst_y1 {
             let ly = (((py as f32 + 0.5 - sy) * inv_zoom).floor() as i32 - src_origin.y)
                 .clamp(0, max_ly) as usize;
-            let s_row = ly * src_stride_px * 4;
+            let s_row = ly * src_w * 4;
             let d_row = py as usize * surf_w * 4;
             for px in dst_x0..dst_x1 {
                 let lx = (((px as f32 + 0.5 - sx) * inv_zoom).floor() as i32 - src_origin.x)
@@ -1115,6 +1200,43 @@ fn clip_rounded_corners_to_white(surface: &mut Surface<'_>, r: PhysicalRect, rad
     }
 }
 
+fn draw_strip_axis_bar(
+    surface: &mut Surface<'_>,
+    bar_rc: PhysicalRect,
+    layout: &EditorLayout,
+    doc: &ImageEditorDoc,
+    hovered: Option<EditorControl>,
+    texts: &mut Vec<TextRun>,
+) {
+    let s = layout.scale;
+    let radius = bar_rc.height as f32 * 0.5;
+    surface.draw_soft_shadow(bar_rc, radius, (2.5 * s).round() as i32);
+    surface.fill_rounded_rect(bar_rc, radius, TOOLBAR_BG);
+    surface.stroke_rounded_rect(bar_rc, radius, 1.0, TOOLBAR_BORDER);
+
+    for hit in &layout.hits {
+        let (label, active) = match hit.id {
+            EditorControl::StyleStripAuto => ("自动", doc.strip_axis == StripAxisMode::Auto),
+            EditorControl::StyleStripRow => ("裁剪行", doc.strip_axis == StripAxisMode::Row),
+            EditorControl::StyleStripColumn => ("裁剪列", doc.strip_axis == StripAxisMode::Column),
+            _ => continue,
+        };
+        let hov = hovered == Some(hit.id);
+        let r = hit.rect.height as f32 * 0.5;
+        draw_small_btn_bg(surface, hit.rect, active, hov, r);
+        texts.push(TextRun {
+            x: hit.rect.x,
+            y: hit.rect.y,
+            width: hit.rect.width as i32,
+            height: hit.rect.height as i32,
+            text: label.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: toolbar_icon_color(active, false),
+        });
+    }
+}
+
 fn draw_annotation_style_bar(
     surface: &mut Surface<'_>,
     bar_rc: PhysicalRect,
@@ -1273,7 +1395,6 @@ fn draw_chrome_and_toolbar_buttons(
     doc: &ImageEditorDoc,
     topmost: bool,
     hovered: Option<EditorControl>,
-    texts: &mut Vec<TextRun>,
 ) {
     let s = layout.scale;
     let btn_r = 6.0 * s;
@@ -1318,35 +1439,8 @@ fn draw_chrome_and_toolbar_buttons(
                 let fg = if hov { WHITE } else { TEXT_MUTED };
                 draw_toolbar_icon_sized(surface, ToolbarAction::Cancel, cx, cy, cap_icon_box, fg);
             }
-            EditorControl::ToggleMode => {
-                let pan = doc.mode == EditorMode::Pan;
-                let bg = if pan {
-                    TOOLBAR_ACTIVE
-                } else if hov {
-                    TOOLBAR_HOVER
-                } else {
-                    CANVAS_BG
-                };
-                surface.fill_rounded_rect(hit.rect, hit.rect.height as f32 * 0.5, bg);
-                surface.stroke_rounded_rect(
-                    hit.rect,
-                    hit.rect.height as f32 * 0.5,
-                    1.0,
-                    if pan { ACCENT } else { TOOLBAR_BORDER },
-                );
-                texts.push(TextRun {
-                    x: hit.rect.x,
-                    y: hit.rect.y,
-                    width: hit.rect.width as i32,
-                    height: hit.rect.height as i32,
-                    text: if pan { "拖动模式" } else { "编辑模式" }.into(),
-                    style: TextStyle::UiCaption,
-                    align: TextAlign::Center,
-                    color: if pan { ACCENT } else { TEXT_MUTED },
-                });
-            }
             EditorControl::Tool(tool) => {
-                let active = doc.mode == EditorMode::Edit && doc.tool == tool;
+                let active = doc.active_tool == Some(tool);
                 draw_small_btn_bg(surface, hit.rect, active, hov, btn_r);
                 let fg = toolbar_icon_color(active, false);
                 match tool {
@@ -1416,6 +1510,78 @@ fn draw_chrome_and_toolbar_buttons(
                 );
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustpin_core::CapturedFrame;
+
+    use super::*;
+
+    fn make_gradient_frame(w: u32, h: u32) -> CapturedFrame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                bgra[off] = (x * 255 / w.max(1)) as u8;
+                bgra[off + 1] = (y * 255 / h.max(1)) as u8;
+                bgra[off + 2] = 0x80;
+                bgra[off + 3] = 255;
+            }
+        }
+        CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, w, h),
+            bgra,
+        }
+    }
+
+    #[test]
+    fn blit_viewport_image_preserves_aspect_ratio_and_alignment_at_all_zooms() {
+        // 源图大于视口，专门验证 100%、150%、250% 放大超过画布尺寸时不发生裁切偏移或拉伸变形
+        let frame = make_gradient_frame(400, 300);
+        let canvas_rc = PhysicalRect::new(10, 10, 180, 140);
+
+        for with_annotation in [false, true] {
+            let mut doc = ImageEditorDoc::new(frame.clone());
+            if with_annotation {
+                // 在左上角 (2, 2) 放置一个不影响中心采样点的小标注，覆盖带标注与无标注双缓存路径
+                doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
+                doc.canvas.begin_draw(PhysicalPoint::new(2, 2));
+            }
+            let mut cache = CompositeCache::default();
+
+            for zoom in [0.5f32, 1.0, 1.5, 1.76, 2.5] {
+                doc.viewport.zoom = zoom;
+                doc.viewport.pan_x = -25.0;
+                doc.viewport.pan_y = 18.0;
+
+                let mut buf = vec![0u8; 200 * 160 * 4];
+                let mut surface = Surface::new(200, 160, &mut buf);
+                let (sx, sy, sw, sh) =
+                    doc.viewport
+                        .image_screen_rect(canvas_rc, doc.width(), doc.height());
+                blit_viewport_image(&mut surface, &doc, &mut cache, canvas_rc, sx, sy, sw, sh);
+
+                // 校验视口内多个采样点精确对应原图 (x, y) 渐变值（右侧与底侧绝不被错误钳制）
+                for &(px, py) in &[(40i32, 40i32), (100, 80), (165, 130)] {
+                    let fx = (px as f32 + 0.5 - sx) / zoom;
+                    let fy = (py as f32 + 0.5 - sy) / zoom;
+                    if fx < 30.0 || fy < 30.0 || fx >= 398.0 || fy >= 298.0 {
+                        continue;
+                    }
+                    let exp_b = (fx * 255.0 / 400.0).round() as i32;
+                    let exp_g = (fy * 255.0 / 300.0).round() as i32;
+                    let off = (py as usize * 200 + px as usize) * 4;
+                    let got_b = buf[off] as i32;
+                    let got_g = buf[off + 1] as i32;
+                    assert!(
+                        (got_b - exp_b).abs() <= 3 && (got_g - exp_g).abs() <= 3,
+                        "mismatch at zoom={zoom} ann={with_annotation} pt=({px},{py}): got=({got_b},{got_g}) exp=({exp_b},{exp_g})"
+                    );
+                }
+            }
         }
     }
 }

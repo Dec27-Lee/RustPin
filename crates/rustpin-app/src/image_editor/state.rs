@@ -10,24 +10,26 @@ pub const MIN_ZOOM: f32 = 0.10;
 pub const MAX_ZOOM: f32 = 5.0;
 const MAX_IMAGE_UNDO: usize = 12;
 
-/// 编辑器交互模式（空格键快速切换）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditorMode {
-    /// 编辑模式（默认）：响应条带裁切、框选裁剪或当前选中的矢量标注工具。
-    Edit,
-    /// 拖动模式：左键拖拽平移画布视野。
-    Pan,
-}
-
-/// 编辑器工具集合。
+/// 编辑器工具集合（未选中任何工具时默认处于鼠标拖拽平移 + 滚轮缩放模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorTool {
-    /// 条带裁切（默认）：拖拽横向生成纵向整高红色删减带，拖拽纵向生成横向整宽红色删减带。
+    /// 条带裁切：拖拽或单击删减纵向整列 / 横向整行并无缝拼接。
     StripCut,
     /// 框选裁剪：拖拽矩形保留框内图像并支持 8 向控点微调。
     RectCrop,
     /// 矢量标注工具（复用 `AnnotationCanvas`）。
     Annotate(ToolKind),
+}
+
+/// 条带裁切轴向模式（支持自动方向判断，或显式锁定裁剪行 / 裁剪列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripAxisMode {
+    /// 自动：横向拖拽裁切列、纵向拖拽裁切行；单击时按图像纵横比自动决定。
+    Auto,
+    /// 裁剪行：强制横向整宽条带（移除选中行并上下无缝拼接）。
+    Row,
+    /// 裁剪列：强制纵向整高条带（移除选中列并左右无缝拼接）。
+    Column,
 }
 
 /// 条带裁切方向。
@@ -143,7 +145,9 @@ impl ViewportTransform {
         (cx - sw * 0.5, cy - sh * 0.5, sw, sh)
     }
 
-    /// 以鼠标所在客户区点为锚点平滑缩放，保持指针下的图像像素不动。
+    /// 以鼠标所在客户区点为锚点平滑缩放：
+    /// - 指针位于图像内部时保持指针下像素静止；
+    /// - 指针位于四周空白点阵区时围绕图像当前中心缩放，避免画面莫名漂移。
     pub fn zoom_around_point(
         &mut self,
         factor: f32,
@@ -156,17 +160,39 @@ impl ViewportTransform {
         if (next_zoom - self.zoom).abs() < 1e-4 {
             return false;
         }
-        let (ix, iy) = self.client_to_image_f32(anchor, canvas_rect, img_w, img_h);
-        let canvas_cx = canvas_rect.x as f32 + canvas_rect.width as f32 * 0.5;
-        let canvas_cy = canvas_rect.y as f32 + canvas_rect.height as f32 * 0.5;
-        let new_img_x = anchor.x as f32 - ix * next_zoom;
-        let new_img_y = anchor.y as f32 - iy * next_zoom;
-        let new_center_x = new_img_x + img_w as f32 * next_zoom * 0.5;
-        let new_center_y = new_img_y + img_h as f32 * next_zoom * 0.5;
+        let (sx, sy, sw, sh) = self.image_screen_rect(canvas_rect, img_w, img_h);
+        let ax = anchor.x as f32;
+        let ay = anchor.y as f32;
+        let inside_img = ax >= sx && ax <= sx + sw && ay >= sy && ay <= sy + sh;
+        if inside_img {
+            let ix = (ax - sx) / self.zoom;
+            let iy = (ay - sy) / self.zoom;
+            let canvas_cx = canvas_rect.x as f32 + canvas_rect.width as f32 * 0.5;
+            let canvas_cy = canvas_rect.y as f32 + canvas_rect.height as f32 * 0.5;
+            let new_img_x = ax - ix * next_zoom;
+            let new_img_y = ay - iy * next_zoom;
+            let new_center_x = new_img_x + img_w as f32 * next_zoom * 0.5;
+            let new_center_y = new_img_y + img_h as f32 * next_zoom * 0.5;
+            self.pan_x = new_center_x - canvas_cx;
+            self.pan_y = new_center_y - canvas_cy;
+        }
         self.zoom = next_zoom;
-        self.pan_x = new_center_x - canvas_cx;
-        self.pan_y = new_center_y - canvas_cy;
+        self.clamp_pan(canvas_rect, img_w, img_h);
         true
+    }
+
+    /// 限制平移范围，确保图像始终至少保留一部分在画布视口内可见，不会拖丢到屏外。
+    pub fn clamp_pan(&mut self, canvas_rect: PhysicalRect, img_w: u32, img_h: u32) {
+        let sw = img_w as f32 * self.zoom;
+        let sh = img_h as f32 * self.zoom;
+        let cw = canvas_rect.width as f32;
+        let ch = canvas_rect.height as f32;
+        let keep_x = (sw * 0.5).min(64.0);
+        let keep_y = (sh * 0.5).min(64.0);
+        let max_pan_x = (cw * 0.5 + sw * 0.5 - keep_x).max(0.0);
+        let max_pan_y = (ch * 0.5 + sh * 0.5 - keep_y).max(0.0);
+        self.pan_x = self.pan_x.clamp(-max_pan_x, max_pan_x);
+        self.pan_y = self.pan_y.clamp(-max_pan_y, max_pan_y);
     }
 
     pub fn client_to_image_f32(
@@ -221,8 +247,9 @@ pub struct ImageEditorDoc {
     pub frame: CapturedFrame,
     pub orig_origin: PhysicalPoint,
     pub frame_epoch: u64,
-    pub mode: EditorMode,
-    pub tool: EditorTool,
+    /// 当前选中的工具；`None` 表示未选中任何工具（直接鼠标左键拖拽平移 + 滚轮缩放）。
+    pub active_tool: Option<EditorTool>,
+    pub strip_axis: StripAxisMode,
     pub viewport: ViewportTransform,
     pub canvas: AnnotationCanvas,
     pub strip: Option<StripSelection>,
@@ -240,8 +267,9 @@ impl ImageEditorDoc {
             frame,
             orig_origin,
             frame_epoch: 1,
-            mode: EditorMode::Edit,
-            tool: EditorTool::StripCut,
+            // 打开后默认不选中任何工具，直接左键拖拽平移 + 滚轮缩放。
+            active_tool: None,
+            strip_axis: StripAxisMode::Auto,
             viewport: ViewportTransform::default(),
             canvas: AnnotationCanvas::default(),
             strip: None,
@@ -259,21 +287,26 @@ impl ImageEditorDoc {
         self.frame.height()
     }
 
-    pub fn set_tool(&mut self, tool: EditorTool) {
+    /// 选中指定工具进入对应裁剪/标注模式；若传入 `None` 则取消选中并回到拖动模式。
+    pub fn select_tool(&mut self, tool: Option<EditorTool>) {
         self.canvas.commit_text();
         self.canvas.commit_polyline();
-        self.tool = tool;
-        self.mode = EditorMode::Edit;
+        self.active_tool = tool;
         match tool {
-            EditorTool::StripCut => {
+            None => {
+                self.canvas.active_tool = None;
+                self.strip = None;
+                self.crop_rect = None;
+            }
+            Some(EditorTool::StripCut) => {
                 self.canvas.active_tool = None;
                 self.crop_rect = None;
             }
-            EditorTool::RectCrop => {
+            Some(EditorTool::RectCrop) => {
                 self.canvas.active_tool = None;
                 self.strip = None;
             }
-            EditorTool::Annotate(kind) => {
+            Some(EditorTool::Annotate(kind)) => {
                 self.strip = None;
                 self.crop_rect = None;
                 self.canvas.select_tool(kind);
@@ -281,11 +314,73 @@ impl ImageEditorDoc {
         }
     }
 
-    pub fn toggle_mode(&mut self) {
-        self.mode = match self.mode {
-            EditorMode::Edit => EditorMode::Pan,
-            EditorMode::Pan => EditorMode::Edit,
+    /// 点击工具栏图标：若该工具已选中则取消选中回到拖动模式，否则切换为该工具。
+    pub fn toggle_tool(&mut self, tool: EditorTool) {
+        if self.active_tool == Some(tool) {
+            self.select_tool(None);
+        } else {
+            self.select_tool(Some(tool));
+        }
+    }
+
+    /// 切换条带裁切轴向模式（自动 / 裁剪行 / 裁剪列），若当前已有选区则同步按新方向就地重落。
+    pub fn set_strip_axis(&mut self, axis: StripAxisMode) {
+        self.strip_axis = axis;
+        self.select_tool(Some(EditorTool::StripCut));
+        if let Some(sel) = self.strip {
+            let target_orient = match axis {
+                StripAxisMode::Row => Some(StripOrientation::Horizontal),
+                StripAxisMode::Column => Some(StripOrientation::Vertical),
+                StripAxisMode::Auto => None,
+            };
+            if let Some(orient) = target_orient {
+                if sel.orientation != orient {
+                    let center =
+                        PhysicalPoint::new(self.width() as i32 / 2, self.height() as i32 / 2);
+                    self.select_default_strip_at(center);
+                }
+            }
+        }
+    }
+
+    /// 在条带裁切模式下单击画布时，于点击处立即落下一个可拖拽调节边界的默认裁切行或裁切列。
+    pub fn select_default_strip_at(&mut self, img_pt: PhysicalPoint) {
+        let w = self.width() as i32;
+        let h = self.height() as i32;
+        let orientation = match self.strip_axis {
+            StripAxisMode::Row => StripOrientation::Horizontal,
+            StripAxisMode::Column => StripOrientation::Vertical,
+            StripAxisMode::Auto => {
+                if h >= w {
+                    StripOrientation::Horizontal
+                } else {
+                    StripOrientation::Vertical
+                }
+            }
         };
+        let (limit, center) = match orientation {
+            StripOrientation::Vertical => (w, img_pt.x.clamp(0, w)),
+            StripOrientation::Horizontal => (h, img_pt.y.clamp(0, h)),
+        };
+        let max_cut = (limit - 16).max(0);
+        if max_cut < 4 {
+            return;
+        }
+        let span = ((limit as f32 * 0.16).round() as i32)
+            .clamp(32, 220)
+            .min(max_cut)
+            .max(4);
+        let half = span / 2;
+        let start = (center - half).clamp(0, (limit - span).max(0));
+        let end = (start + span).min(limit);
+        let sel = StripSelection {
+            orientation,
+            start,
+            end,
+        };
+        if sel.is_valid(self.width(), self.height()) {
+            self.strip = Some(sel);
+        }
     }
 
     pub fn cancel_pending_cut(&mut self) -> bool {
@@ -752,11 +847,11 @@ mod tests {
     #[test]
     fn undo_redo_spans_both_annotations_and_strip_cut() {
         let mut doc = ImageEditorDoc::new(make_test_frame(100, 80));
-        doc.set_tool(EditorTool::Annotate(ToolKind::Step));
+        doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
         doc.canvas.begin_draw(PhysicalPoint::new(30, 30));
         assert_eq!(doc.canvas.items.len(), 1);
 
-        doc.set_tool(EditorTool::StripCut);
+        doc.select_tool(Some(EditorTool::StripCut));
         doc.strip = Some(StripSelection {
             orientation: StripOrientation::Vertical,
             start: 40,
@@ -767,7 +862,7 @@ mod tests {
         assert!(doc.canvas.items.is_empty());
 
         // 再画一笔标注后依次撤销：先撤新标注 -> 再撤裁切恢复宽 100 与原标注
-        doc.set_tool(EditorTool::Annotate(ToolKind::Step));
+        doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
         doc.canvas.begin_draw(PhysicalPoint::new(10, 10));
         assert!(doc.undo());
         assert_eq!(doc.width(), 80);
@@ -778,5 +873,43 @@ mod tests {
         // 重做恢复裁切结果
         assert!(doc.redo());
         assert_eq!(doc.width(), 80);
+    }
+
+    #[test]
+    fn opens_with_no_tool_selected_and_toggles_strip_cut_via_toolbar() {
+        let mut doc = ImageEditorDoc::new(make_test_frame(200, 400));
+        // 打开后默认不选中任何工具，直接鼠标拖拽平移 + 滚轮缩放
+        assert_eq!(doc.active_tool, None);
+
+        // 点击工具栏图标进入裁剪模式，再次点击取消选中回到拖动模式
+        doc.toggle_tool(EditorTool::StripCut);
+        assert_eq!(doc.active_tool, Some(EditorTool::StripCut));
+        doc.toggle_tool(EditorTool::StripCut);
+        assert_eq!(doc.active_tool, None);
+
+        // 切换为裁剪行后单击即可落选横向条带
+        doc.set_strip_axis(StripAxisMode::Row);
+        assert_eq!(doc.active_tool, Some(EditorTool::StripCut));
+        doc.select_default_strip_at(PhysicalPoint::new(100, 180));
+        let row_sel = doc.strip.expect("row strip");
+        assert_eq!(row_sel.orientation, StripOrientation::Horizontal);
+        assert!(row_sel.is_valid(doc.width(), doc.height()));
+
+        // 切换为裁剪列时就地翻转为纵向整高条带
+        doc.set_strip_axis(StripAxisMode::Column);
+        let col_sel = doc.strip.expect("column strip");
+        assert_eq!(col_sel.orientation, StripOrientation::Vertical);
+        assert!(col_sel.is_valid(doc.width(), doc.height()));
+    }
+
+    #[test]
+    fn zoom_outside_image_keeps_center_without_drifting() {
+        let canvas = PhysicalRect::new(14, 42, 900, 600);
+        let mut vp = ViewportTransform::default();
+        vp.fit_to_canvas(200, 600, canvas, 1.0);
+        // 指针位于左侧空白点阵区，不应引起图像左右跑偏
+        assert!(vp.zoom_around_point(1.5, PhysicalPoint::new(40, 200), canvas, 200, 600));
+        assert!((vp.pan_x).abs() < 1e-3);
+        assert!((vp.pan_y).abs() < 1e-3);
     }
 }
