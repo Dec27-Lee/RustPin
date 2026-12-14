@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 pub use error::CaptureError;
 
-/// 优先走 DXGI GPU 抓屏（含 HDR 色调映射），远程桌面、受限环境或驱动返回全黑帧时自动降级到 GDI BitBlt。
+/// 优先走 DXGI GPU 抓屏（HDR 显示器才做 FP16 色调映射，SDR 显示器原样直出），远程桌面、受限环境或驱动返回全黑帧时自动降级到 GDI BitBlt。
 pub fn capture_desktop(monitors: &[MonitorInfo]) -> Result<CapturedFrame, CaptureError> {
     let bounds = virtual_bounds(monitors).ok_or(CaptureError::NoMonitors)?;
 
