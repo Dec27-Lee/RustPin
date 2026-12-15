@@ -60,10 +60,37 @@ jobs:
           name: rustpin.exe
           path: dist/rustpin.exe*
 
+      - name: Extract Release Notes from CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notesPath = "dist/RELEASE_NOTES.md"
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content -LiteralPath "CHANGELOG.md" -Encoding utf8
+            $escaped = [regex]::Escape($tag)
+            $start = -1
+            $end = $lines.Count
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^##\s+\[$escaped\]") {
+                $start = $i
+                continue
+              }
+              if ($start -ge 0 -and $lines[$i] -match "^##\s+\[") {
+                $end = $i
+                break
+              }
+            }
+            if ($start -ge 0) {
+              ($lines[$start..($end - 1)] -join "`n").Trim() | Set-Content -LiteralPath $notesPath -Encoding utf8
+            }
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
             dist/rustpin.exe
