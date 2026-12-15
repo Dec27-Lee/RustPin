@@ -7,13 +7,10 @@
 //! - 色彩格式下拉选择器（Hex / RGB / HSV）与合体数值/透明度输入框；
 //! - 底部「确认」「取消」主次操作按钮。
 
-use std::io::Cursor;
-use std::sync::OnceLock;
-
 use rustpin_core::{PhysicalRect, Rgba};
 
 use crate::color_picker::{hsv_to_rgba, ColorPickerState, PickerFocus, PickerHit};
-use crate::icons::draw_chevron_icon;
+use crate::icons::{draw_app_icon, draw_chevron_icon};
 use crate::text::{TextAlign, TextRun, TextStyle};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, CONTROL_BORDER, PANEL_CANVAS_BG, PANEL_DIVIDER, TEXT_HINT,
@@ -92,7 +89,7 @@ pub(super) fn draw_color_picker(
     surface.stroke_rounded_rect(panel, radius, 1.0, TOOLBAR_BORDER);
 
     // 标题栏左侧迷你品牌徽章与「选择颜色」标题
-    draw_picker_brand_badge(surface, icon_r, s);
+    draw_app_icon(surface, icon_r);
     texts.push(TextRun {
         x: title_r.x,
         y: title_r.y,
@@ -434,84 +431,6 @@ fn draw_top_rounded_header(surface: &mut Surface<'_>, r: PhysicalRect, radius: f
     if r.bottom() > y_mid {
         surface.fill_rect(r.x, y_mid, r.width as i32, r.bottom() - y_mid, c);
     }
-}
-
-fn draw_picker_brand_badge(surface: &mut Surface<'_>, r: PhysicalRect, _s: f32) {
-    let Some((src_w, src_h, rgba)) = app_icon_rgba() else {
-        return;
-    };
-    let (src_w, src_h) = (*src_w, *src_h);
-    let dw = r.width as i32;
-    let dh = r.height as i32;
-    if dw <= 0 || dh <= 0 || src_w == 0 || src_h == 0 {
-        return;
-    }
-
-    // 使用预乘 Alpha 区域盒式下采样，将 256x256 系统应用图标无锯齿缩放至标题栏尺寸。
-    let scale_x = src_w as f32 / dw as f32;
-    let scale_y = src_h as f32 / dh as f32;
-    for dy in 0..dh {
-        let sy0 = ((dy as f32 * scale_y).floor() as u32).min(src_h - 1);
-        let sy1 = (((dy + 1) as f32 * scale_y).ceil() as u32).clamp(sy0 + 1, src_h);
-        for dx in 0..dw {
-            let sx0 = ((dx as f32 * scale_x).floor() as u32).min(src_w - 1);
-            let sx1 = (((dx + 1) as f32 * scale_x).ceil() as u32).clamp(sx0 + 1, src_w);
-            let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            let mut cnt = 0.0f32;
-            for sy in sy0..sy1 {
-                let row = (sy * src_w) as usize;
-                for sx in sx0..sx1 {
-                    let idx = (row + sx as usize) * 4;
-                    let a = rgba[idx + 3] as f32 / 255.0;
-                    sr += rgba[idx] as f32 * a;
-                    sg += rgba[idx + 1] as f32 * a;
-                    sb += rgba[idx + 2] as f32 * a;
-                    sa += a;
-                    cnt += 1.0;
-                }
-            }
-            let avg_a = (sa / cnt).clamp(0.0, 1.0);
-            if avg_a <= 0.002 {
-                continue;
-            }
-            let inv_sa = 1.0 / sa.max(1e-6);
-            let c = Rgba::new(
-                (sr * inv_sa).round().clamp(0.0, 255.0) as u8,
-                (sg * inv_sa).round().clamp(0.0, 255.0) as u8,
-                (sb * inv_sa).round().clamp(0.0, 255.0) as u8,
-                (avg_a * 255.0).round().clamp(0.0, 255.0) as u8,
-            );
-            surface.blend_pixel(r.x + dx, r.y + dy, c, 1.0);
-        }
-    }
-}
-
-/// 懒加载并解码内嵌的本系统应用图标（`assets/icon.png`）。
-fn app_icon_rgba() -> Option<&'static (u32, u32, Vec<u8>)> {
-    static CACHE: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            const ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon.png");
-            let mut decoder = png::Decoder::new(Cursor::new(ICON_PNG));
-            decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-            let mut reader = decoder.read_info().ok()?;
-            let mut buf = vec![0u8; reader.output_buffer_size()?];
-            let info = reader.next_frame(&mut buf).ok()?;
-            let bytes = &buf[..info.buffer_size()];
-            let rgba = match info.color_type {
-                png::ColorType::Rgba => bytes.to_vec(),
-                png::ColorType::Rgb => {
-                    let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                    for px in bytes.as_chunks::<3>().0 {
-                        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                    }
-                    out
-                }
-                _ => return None,
-            };
-            Some((info.width, info.height, rgba))
-        })
-        .as_ref()
 }
 
 fn draw_sv_box(surface: &mut Surface<'_>, rect: PhysicalRect, hue: f32) {

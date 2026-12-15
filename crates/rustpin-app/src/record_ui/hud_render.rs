@@ -23,11 +23,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity,
-    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_ERASEBKGND, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+use crate::floating_ui::exclude_window_from_capture;
 
 use crate::text::rasterize_text_mask;
 use crate::theme::WHITE;
@@ -131,9 +133,8 @@ impl InputHudOverlay {
             .ok()?
         };
 
-        // 优先从抓屏流中排除实时浮窗，改由后台录制线程统一合成到视频帧，避免双层叠影与光标闪烁。
-        let excluded_from_capture =
-            unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
+        // 优先从抓屏流中排除实时浮窗（仅在 Win10 2004+ 启用，避免旧版 Win10 退化为纯黑遮罩）。
+        let excluded_from_capture = exclude_window_from_capture(hwnd);
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {

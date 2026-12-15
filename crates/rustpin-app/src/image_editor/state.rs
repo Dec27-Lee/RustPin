@@ -553,7 +553,7 @@ impl ImageEditorDoc {
         let visible = region.intersect(&canvas_rect)?;
         let cx = visible.x + visible.width as i32 / 2;
         let cy = visible.y + visible.height as i32 / 2;
-        let pad = (8.0 * scale).round() as i32;
+        let pad = (12.0 * scale).round() as i32;
         let bx = (cx - btn_w / 2).clamp(
             canvas_rect.x + pad,
             (canvas_rect.right() - btn_w - pad).max(canvas_rect.x + pad),

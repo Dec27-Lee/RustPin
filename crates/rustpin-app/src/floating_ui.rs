@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -12,26 +13,26 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetDeviceCaps,
-    GetStockObject, InvalidateRect, Rectangle, ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
+    BeginPaint, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+    GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
-    LOGPIXELSX, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    LOGPIXELSX, PAINTSTRUCT, RGN_DIFF, RGN_ERROR, SRCCOPY,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect, LoadCursorW,
-    LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, IMAGE_ICON, LR_DEFAULTCOLOR, LWA_COLORKEY, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
-    SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    LoadImageW, RegisterClassW, SendMessageW, SetCursor, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTTRANSPARENT,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IMAGE_ICON,
+    LR_DEFAULTCOLOR, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::icons::draw_checkmark_icon;
@@ -44,13 +45,62 @@ use crate::theme::{
 };
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
-const COLOR_KEY_MAGENTA: u32 = 0x00FF_00FF;
 const HOLLOW_FRAME_CLASS: windows::core::PCWSTR = w!("RustPin.HollowFrameWindow");
 const FLOATING_TOOLTIP_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingTooltipWindow");
 
-/// 将辅助浮窗标记为不参与屏幕捕获（Windows 10 2004+），避免长截图等 GDI 抓屏录入 UI 气泡或边框。
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// 通过 `ntdll!RtlGetVersion` 查询真实系统版本号，避免未声明兼容清单时版本 API 被系统谎报。
+fn query_windows_version() -> Option<(u32, u32)> {
+    type FnRtlGetVersion = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
+        let rtl_get_version: FnRtlGetVersion = std::mem::transmute(proc);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        if rtl_get_version(&mut info) == 0 {
+            Some((info.dw_major_version, info.dw_build_number))
+        } else {
+            None
+        }
+    }
+}
+
+/// 判断当前 Windows 版本是否原生支持 `WDA_EXCLUDEFROMCAPTURE`（Windows 10 2004 / Build 19041+）。
+///
+/// 在更早的 Win10（如 1809 LTSC / 1903 / 1909）上调用 `WDA_EXCLUDEFROMCAPTURE`（0x11）
+/// 会退化为 `WDA_MONITOR`（0x01），导致 GDI `BitBlt` 将窗口区域涂成纯黑遮挡内容。
+pub(crate) fn supports_exclude_from_capture() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        query_windows_version()
+            .is_some_and(|(major, build)| is_exclude_from_capture_supported(major, build))
+    })
+}
+
+#[inline]
+const fn is_exclude_from_capture_supported(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 19041)
+}
+
+/// 将辅助浮窗标记为不参与屏幕捕获（仅在 Windows 10 2004+ 启用），避免旧版 Win10 退化为纯黑遮罩。
 pub(crate) fn exclude_window_from_capture(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
+    if hwnd.0.is_null() || !supports_exclude_from_capture() {
         return false;
     }
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
@@ -675,20 +725,21 @@ impl HollowFrameWindow {
         }
 
         let pad = 3;
+        let win_w = rect.width as i32 + pad * 2;
+        let win_h = rect.height as i32 + pad * 2;
+        // 使用真实镂空 HRGN（外框减内框）替代覆盖整块选区的 WS_EX_LAYERED + LWA_COLORKEY：
+        // 1. 选区内部不归属本窗口，彻底避免 Win10 下 BitBlt/WDA_EXCLUDEFROMCAPTURE 把选区涂黑；
+        // 2. 选区内部点击、鼠标滚轮与 WindowFromPoint 探测 100% 直达底层目标窗口。
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                 HOLLOW_FRAME_CLASS,
                 w!(""),
                 WS_POPUP,
                 rect.x - pad,
                 rect.y - pad,
-                rect.width as i32 + pad * 2,
-                rect.height as i32 + pad * 2,
+                win_w,
+                win_h,
                 None,
                 None,
                 hinstance,
@@ -702,8 +753,24 @@ impl HollowFrameWindow {
         });
 
         unsafe {
-            let _ =
-                SetLayeredWindowAttributes(hwnd, COLORREF(COLOR_KEY_MAGENTA), 255, LWA_COLORKEY);
+            let outer = CreateRectRgn(0, 0, win_w, win_h);
+            let inner = CreateRectRgn(pad, pad, win_w - pad, win_h - pad);
+            if !outer.is_invalid() && !inner.is_invalid() {
+                let kind = CombineRgn(outer, outer, inner, RGN_DIFF);
+                let _ = DeleteObject(inner);
+                if kind != RGN_ERROR && SetWindowRgn(hwnd, outer, true) != 0 {
+                    // SetWindowRgn 成功后系统接管 outer 句柄生命周期，禁止再次 DeleteObject。
+                } else {
+                    let _ = DeleteObject(outer);
+                }
+            } else {
+                if !outer.is_invalid() {
+                    let _ = DeleteObject(outer);
+                }
+                if !inner.is_invalid() {
+                    let _ = DeleteObject(inner);
+                }
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         Ok(Self { hwnd })
@@ -741,36 +808,26 @@ unsafe extern "system" fn hollow_frame_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        let color = FRAME_COLORS.with(|map| {
-            map.borrow()
-                .get(&(hwnd.0 as isize))
-                .copied()
-                .unwrap_or(0x00FF_8925)
-        });
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let bg = CreateSolidBrush(COLORREF(COLOR_KEY_MAGENTA));
-        FillRect(hdc, &ps.rcPaint, bg);
-        let _ = DeleteObject(bg);
-
-        let pen = CreatePen(PS_SOLID, 3, COLORREF(color));
-        let old_pen = SelectObject(hdc, pen);
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let _ = Rectangle(
-            hdc,
-            ps.rcPaint.left + 1,
-            ps.rcPaint.top + 1,
-            ps.rcPaint.right - 1,
-            ps.rcPaint.bottom - 1,
-        );
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(pen);
-        let _ = EndPaint(hwnd, &ps);
-        return LRESULT(0);
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let color = FRAME_COLORS.with(|map| {
+                map.borrow()
+                    .get(&(hwnd.0 as isize))
+                    .copied()
+                    .unwrap_or(0x00FF_8925)
+            });
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(hdc, &ps.rcPaint, brush);
+            let _ = DeleteObject(brush);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 struct TooltipRenderState {
@@ -1445,5 +1502,15 @@ mod tests {
             t,
         );
         assert!(d_outside_tip > 2.0);
+    }
+
+    #[test]
+    fn exclude_from_capture_requires_win10_2004_or_newer() {
+        assert!(!is_exclude_from_capture_supported(10, 17763)); // Win10 1809 / LTSC 2019
+        assert!(!is_exclude_from_capture_supported(10, 18363)); // Win10 1909
+        assert!(is_exclude_from_capture_supported(10, 19041)); // Win10 2004
+        assert!(is_exclude_from_capture_supported(10, 19045)); // Win10 22H2
+        assert!(is_exclude_from_capture_supported(10, 22621)); // Win11
+        assert!(is_exclude_from_capture_supported(11, 0));
     }
 }
