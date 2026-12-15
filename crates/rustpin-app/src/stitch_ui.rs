@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,23 +8,28 @@ use rustpin_capture::gdi::capture_gdi;
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
 use rustpin_stitch::{ScrollStitcher, StitchDirection, StitchUpdate};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect, KillTimer,
-    PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, WindowFromPoint, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
+    KillTimer, PostMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowPos, ShowWindow,
+    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
@@ -64,33 +70,41 @@ const CAPTURE_TICK_MS: u32 = 80;
 const ANIM_TICK_MS: u32 = 50;
 const AUTO_SCROLL_TICK_MS: u64 = 16;
 const AUTO_SCROLL_IDLE: Duration = Duration::from_millis(1400);
-const AUTO_SCROLL_INITIAL_IDLE: Duration = Duration::from_millis(2200);
+const AUTO_SCROLL_INITIAL_IDLE: Duration = Duration::from_millis(2800);
 const SMOOTH_WHEEL_DELTA: i16 = 10;
-const COARSE_HALF_DELTA: i16 = 60;
 const COARSE_FULL_DELTA: i16 = 120;
-const COARSE_HALF_DELAY: Duration = Duration::from_millis(900);
-const COARSE_FULL_DELAY: Duration = Duration::from_millis(1500);
+const COARSE_POST_DELAY: Duration = Duration::from_millis(550);
+const SEND_INPUT_FALLBACK_DELAY: Duration = Duration::from_millis(1050);
 /// `SYNCHRONIZE | TIMER_MODIFY_STATE`，满足高精度等待计时器设置与等待的最小权限。
 const WAITABLE_TIMER_ACCESS: u32 = 0x0010_0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollStepMode {
-    Smooth,
-    CoarseHalf,
-    CoarseFull,
+    SmoothPost,
+    CoarsePost,
+    SendInputFallback,
 }
 
-/// 独立 60Hz 丝滑滚动步进状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollCommand {
+    PostMessage(i16),
+    SendInput(i16),
+}
+
+/// 独立 60Hz 三级自适应滚动步进状态机。
 ///
-/// 一旦检测到目标窗口产生画面位移即锁定当前步长档位：
-/// - 现代窗口（浏览器、VS Code、Electron、WPF 等）首帧起即锁定 60Hz 均匀微步，杜绝前几秒掉档卡顿；
-/// - 忽略小增量的传统 Win32 控件在 900ms / 1500ms 无位移后升级并锁定有效档位，避免来回振荡。
+/// 仅在拼接引擎实际产生有效位移（`note_appended`）后才锁定档位，防止闪烁光标/时钟动画误锁微步档：
+/// - 一档（0..550ms）：60Hz `PostMessageW` 微步滚动，全程不触碰光标，覆盖现代浏览器/VS Code/Electron；
+/// - 二档（550..1050ms）：`PostMessageW` 标准 120 步长，兼容忽略小增量的传统 Win32 控件；
+/// - 三档（>=1050ms 或消息投递失败）：自动升级至硬件级 `SendInput` 滚轮兜底，兼容 Win10 UWP、
+///   资源管理器、微信/Qt、Firefox 或在滚轮处理中校验真实光标位置的窗口。
 struct AutoScrollDriver {
     active: bool,
     started_at: Instant,
     locked_mode: Option<ScrollStepMode>,
     current_mode: ScrollStepMode,
     ticks: u32,
+    post_failures: u32,
 }
 
 impl AutoScrollDriver {
@@ -99,8 +113,9 @@ impl AutoScrollDriver {
             active: false,
             started_at: now,
             locked_mode: None,
-            current_mode: ScrollStepMode::Smooth,
+            current_mode: ScrollStepMode::SmoothPost,
             ticks: 0,
+            post_failures: 0,
         }
     }
 
@@ -108,43 +123,58 @@ impl AutoScrollDriver {
         self.active = true;
         self.started_at = now;
         self.locked_mode = None;
-        self.current_mode = ScrollStepMode::Smooth;
+        self.current_mode = ScrollStepMode::SmoothPost;
         self.ticks = 0;
+        self.post_failures = 0;
     }
 
-    fn note_motion(&mut self) {
+    fn note_appended(&mut self) {
         if self.active && self.locked_mode.is_none() {
             self.locked_mode = Some(self.current_mode);
         }
     }
 
-    fn next_wheel_step(&mut self, now: Instant) -> Option<i16> {
+    fn note_post_failed(&mut self) {
+        if self.active && self.locked_mode.is_none() {
+            self.post_failures = self.post_failures.saturating_add(1);
+        }
+    }
+
+    fn next_wheel_step(&mut self, now: Instant) -> Option<ScrollCommand> {
         if !self.active {
             return None;
         }
         self.ticks = self.ticks.saturating_add(1);
         let mode = if let Some(locked) = self.locked_mode {
             locked
+        } else if self.post_failures >= 3 {
+            ScrollStepMode::SendInputFallback
         } else {
             let elapsed = now.saturating_duration_since(self.started_at);
-            if elapsed < COARSE_HALF_DELAY {
-                ScrollStepMode::Smooth
-            } else if elapsed < COARSE_FULL_DELAY {
-                ScrollStepMode::CoarseHalf
+            if elapsed < COARSE_POST_DELAY {
+                ScrollStepMode::SmoothPost
+            } else if elapsed < SEND_INPUT_FALLBACK_DELAY {
+                ScrollStepMode::CoarsePost
             } else {
-                ScrollStepMode::CoarseFull
+                ScrollStepMode::SendInputFallback
             }
         };
         self.current_mode = mode;
 
         match mode {
-            ScrollStepMode::Smooth => Some(match self.ticks {
+            ScrollStepMode::SmoothPost => Some(ScrollCommand::PostMessage(match self.ticks {
                 1 => 6,
                 2 => 8,
                 _ => SMOOTH_WHEEL_DELTA,
-            }),
-            ScrollStepMode::CoarseHalf => self.ticks.is_multiple_of(6).then_some(COARSE_HALF_DELTA),
-            ScrollStepMode::CoarseFull => self.ticks.is_multiple_of(9).then_some(COARSE_FULL_DELTA),
+            })),
+            ScrollStepMode::CoarsePost => self
+                .ticks
+                .is_multiple_of(8)
+                .then_some(ScrollCommand::PostMessage(COARSE_FULL_DELTA)),
+            ScrollStepMode::SendInputFallback => self
+                .ticks
+                .is_multiple_of(10)
+                .then_some(ScrollCommand::SendInput(COARSE_FULL_DELTA)),
         }
     }
 }
@@ -197,17 +227,17 @@ impl Drop for HighResWaitTimer {
 
 struct AutoScrollShared {
     running: AtomicBool,
-    motion_seen: AtomicBool,
+    appended_seen: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
 struct AutoScrollTarget {
     rect: PhysicalRect,
     direction: StitchDirection,
-    excluded: [isize; 4],
+    excluded: [isize; 5],
 }
 
-/// 独立后台 60Hz 自动滚动控制器：完全脱离 UI 线程的抓屏与拼接耗时，保证首帧起即稳定 60fps 推送滚轮。
+/// 独立后台 60Hz 自动滚动控制器：完全脱离 UI 线程的抓屏与拼接耗时，保证首帧起即稳定推流并支持 Win10 兜底。
 struct AutoScrollController {
     shared: Option<Arc<AutoScrollShared>>,
     last_progress: Instant,
@@ -231,7 +261,7 @@ impl AutoScrollController {
         self.stop();
         let shared = Arc::new(AutoScrollShared {
             running: AtomicBool::new(true),
-            motion_seen: AtomicBool::new(false),
+            appended_seen: AtomicBool::new(false),
         });
         self.shared = Some(Arc::clone(&shared));
         self.last_progress = now;
@@ -245,15 +275,29 @@ impl AutoScrollController {
             let mut next_deadline = Instant::now();
 
             while shared.running.load(Ordering::Acquire) {
-                if shared.motion_seen.load(Ordering::Acquire) {
-                    driver.note_motion();
+                if shared.appended_seen.load(Ordering::Acquire) {
+                    driver.note_appended();
                 }
                 let now = Instant::now();
-                if let Some(delta) = driver.next_wheel_step(now) {
+                if let Some(cmd) = driver.next_wheel_step(now) {
                     if !shared.running.load(Ordering::Acquire) {
                         break;
                     }
-                    post_smooth_wheel_scroll(target.rect, target.direction, delta, target.excluded);
+                    match cmd {
+                        ScrollCommand::PostMessage(delta) => {
+                            if !post_smooth_wheel_scroll(
+                                target.rect,
+                                target.direction,
+                                delta,
+                                target.excluded,
+                            ) {
+                                driver.note_post_failed();
+                            }
+                        }
+                        ScrollCommand::SendInput(delta) => {
+                            send_input_wheel_scroll(target.rect, target.direction, delta, &timer);
+                        }
+                    }
                 }
 
                 next_deadline += tick;
@@ -273,16 +317,12 @@ impl AutoScrollController {
         }
     }
 
-    fn note_visual_motion(&self) {
-        if let Some(shared) = &self.shared {
-            shared.motion_seen.store(true, Ordering::Release);
-        }
-    }
-
     fn note_appended(&mut self, now: Instant) {
         self.last_progress = now;
         self.has_appended = true;
-        self.note_visual_motion();
+        if let Some(shared) = &self.shared {
+            shared.appended_seen.store(true, Ordering::Release);
+        }
     }
 
     fn is_idle_timeout(&self, now: Instant) -> bool {
@@ -302,40 +342,6 @@ impl Drop for AutoScrollController {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// 采样选区中部稀疏网格计算快速 FNV-1a 指纹（<1µs），用于第一时间感知目标窗口是否已开始滚动。
-fn frame_center_fingerprint(frame: &CapturedFrame) -> u64 {
-    let w = frame.width() as usize;
-    let h = frame.height() as usize;
-    if w < 8 || h < 8 {
-        return 0;
-    }
-    let x0 = w / 5;
-    let x1 = (w * 4 / 5).max(x0 + 1);
-    let y0 = h / 5;
-    let y1 = (h * 4 / 5).max(y0 + 1);
-    let step_x = ((x1 - x0) / 16).max(1);
-    let step_y = ((y1 - y0) / 16).max(1);
-
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut y = y0;
-    while y < y1 {
-        let row = y * w * 4;
-        let mut x = x0;
-        while x < x1 {
-            let p = row + x * 4;
-            if p + 3 <= frame.bgra.len() {
-                for &b in &frame.bgra[p..p + 3] {
-                    hash ^= b as u64;
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            }
-            x += step_x;
-        }
-        y += step_y;
-    }
-    hash
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,10 +614,11 @@ struct StitchSessionState {
     direction: StitchDirection,
     stitcher: ScrollStitcher,
     auto_scroll: AutoScrollController,
-    last_capture_fp: u64,
+    capture_err_logged: bool,
     scroll_anim_phase: f32,
     hovered: Option<StitchBtn>,
     hovering_grip: bool,
+    dragging_bar: bool,
     tracking_mouse: bool,
     popup_open: bool,
     popup_placement: Option<PopoverPlacement>,
@@ -632,8 +639,13 @@ pub fn is_active() -> bool {
 pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     close_active_stitch();
 
+    // 等待 DWM 完成上一帧合成，确保刚关闭的全屏截图蒙层已从桌面表面移除，避免首帧误抓暗色蒙层残影。
+    unsafe {
+        let _ = DwmFlush();
+        let _ = DwmFlush();
+    }
+
     let first_frame = capture_gdi(rect).map_err(|_| windows::core::Error::from_win32())?;
-    let initial_fp = frame_center_fingerprint(&first_frame);
     let direction = StitchDirection::Vertical;
     let stitcher = ScrollStitcher::with_direction(&first_frame, direction);
 
@@ -734,14 +746,9 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 
     let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_STITCH);
     let tooltip = FloatingTooltip::new(scale)?;
-    // 排除全部长截图辅助窗口，防止工具栏、方向菜单、预览窗或“停止滚动”气泡被 GDI 抓屏录入拼接画面。
-    for aux_hwnd in [
-        frame.hwnd(),
-        bar_hwnd,
-        preview_hwnd,
-        popup_hwnd,
-        tooltip.hwnd(),
-    ] {
+    // 仅排除悬浮控制窗（HollowFrameWindow 已通过镂空 HRGN 严格位于选区外，避免 Win10 抓屏异常）；
+    // exclude_window_from_capture 内部会检测 Win10 2004+，旧版系统自动跳过以防黑块。
+    for aux_hwnd in [bar_hwnd, preview_hwnd, popup_hwnd, tooltip.hwnd()] {
         exclude_window_from_capture(aux_hwnd);
     }
     let bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
@@ -765,10 +772,11 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
             direction,
             stitcher,
             auto_scroll: AutoScrollController::new(Instant::now()),
-            last_capture_fp: initial_fp,
+            capture_err_logged: false,
             scroll_anim_phase: 0.0,
             hovered: None,
             hovering_grip: false,
+            dragging_bar: false,
             tracking_mouse: false,
             popup_open: false,
             popup_placement: None,
@@ -890,7 +898,6 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
     state.direction = new_dir;
 
     if let Ok(fresh) = capture_gdi(state.rect) {
-        state.last_capture_fp = frame_center_fingerprint(&fresh);
         state.stitcher = ScrollStitcher::with_direction(&fresh, new_dir);
     }
 
@@ -951,20 +958,20 @@ fn export_snapshot() -> Option<CapturedFrame> {
 }
 
 /// 直接向选区中心下的目标窗口投递平滑滚轮消息（纵向 `WM_MOUSEWHEEL` / 横向 `WM_MOUSEHWHEEL`），
-/// 全程不移动系统鼠标指针，彻底消除光标闪烁；可在后台 60Hz 定时线程中安全调用。
+/// 全程不移动系统鼠标指针，彻底消除光标闪烁；返回是否成功投递至非本应用的目标窗口。
 fn post_smooth_wheel_scroll(
     rect: PhysicalRect,
     direction: StitchDirection,
     step_magnitude: i16,
-    excluded_hwnds: [isize; 4],
-) {
+    excluded_hwnds: [isize; 5],
+) -> bool {
     let cx = rect.x + rect.width as i32 / 2;
     let cy = rect.y + rect.height as i32 / 2;
     unsafe {
         let target = WindowFromPoint(POINT { x: cx, y: cy });
         let raw = target.0 as isize;
         if target.0.is_null() || excluded_hwnds.contains(&raw) {
-            return;
+            return false;
         }
         let mag = step_magnitude.abs().max(1);
         let (msg, delta): (u32, i16) = match direction {
@@ -973,7 +980,67 @@ fn post_smooth_wheel_scroll(
         };
         let wparam = WPARAM(((delta as u16) as usize) << 16);
         let lparam = LPARAM((((cy as u16) as isize) << 16) | ((cx as u16) as isize));
-        let _ = PostMessageW(target, msg, wparam, lparam);
+        PostMessageW(target, msg, wparam, lparam).is_ok()
+    }
+}
+
+/// 硬件级 `SendInput` 滚轮兜底：用于 Win10 UWP、资源管理器、微信/Qt、Firefox 等忽略 `PostMessageW` 的窗口。
+///
+/// 若当前光标位于选区之外（例如停在“停止滚动”按钮上），仅在发送滚轮的 15ms 内短暂移至选区中心再自动归位，
+/// 既保证 `win32k` 将真实滚轮事件路由到选区下窗口，又不影响用户随时点击停止。
+fn send_input_wheel_scroll(
+    rect: PhysicalRect,
+    direction: StitchDirection,
+    step_magnitude: i16,
+    timer: &HighResWaitTimer,
+) {
+    let cx = rect.x + rect.width as i32 / 2;
+    let cy = rect.y + rect.height as i32 / 2;
+    let mag = step_magnitude.abs().max(1);
+    let (flag, delta): (_, i32) = match direction {
+        StitchDirection::Vertical => (MOUSEEVENTF_WHEEL, -(mag as i32)),
+        StitchDirection::Horizontal => (MOUSEEVENTF_HWHEEL, mag as i32),
+    };
+
+    unsafe {
+        let mut saved = POINT::default();
+        let has_saved = GetCursorPos(&mut saved).is_ok();
+        let already_inside = has_saved
+            && saved.x >= rect.x + 4
+            && saved.x < rect.right() - 4
+            && saved.y >= rect.y + 4
+            && saved.y < rect.bottom() - 4;
+        let moved = if !already_inside {
+            SetCursorPos(cx, cy).is_ok()
+        } else {
+            false
+        };
+
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
+                    dwFlags: flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+
+        if moved && has_saved {
+            timer.sleep(Duration::from_millis(15));
+            let mut after = POINT::default();
+            if GetCursorPos(&mut after).is_ok()
+                && (after.x - cx).abs() <= 4
+                && (after.y - cy).abs() <= 4
+            {
+                let _ = SetCursorPos(saved.x, saved.y);
+            }
+        }
     }
 }
 
@@ -1428,9 +1495,15 @@ unsafe extern "system" fn bar_wnd_proc(
                         if let Some(state) = slot.borrow_mut().as_mut() {
                             state.tooltip.hide();
                             set_popup_open(state, false);
+                            state.dragging_bar = true;
                         }
                     });
                     begin_window_drag(hwnd);
+                    ACTIVE_STITCH.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state.dragging_bar = false;
+                        }
+                    });
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Direction => {
                     ACTIVE_STITCH.with(|slot| {
@@ -1454,6 +1527,7 @@ unsafe extern "system" fn bar_wnd_proc(
                                         state.bar_hwnd.0 as isize,
                                         state.preview_hwnd.0 as isize,
                                         state.popup_hwnd.0 as isize,
+                                        state.tooltip.hwnd().0 as isize,
                                     ],
                                 };
                                 state.auto_scroll.start(target, Instant::now());
@@ -1541,25 +1615,32 @@ unsafe extern "system" fn bar_wnd_proc(
                             should_close = true;
                             return;
                         }
-                        if let Ok(frame) = capture_gdi(state.rect) {
-                            let now = Instant::now();
-                            let fp = frame_center_fingerprint(&frame);
-                            if fp != state.last_capture_fp {
-                                state.last_capture_fp = fp;
-                                state.auto_scroll.note_visual_motion();
+                        // 拖动工具栏期间暂停同步 GDI 抓屏与拼接，避免 80ms 定时抓屏阻塞拖拽消息循环导致掉帧。
+                        if state.dragging_bar {
+                            return;
+                        }
+                        match capture_gdi(state.rect) {
+                            Ok(frame) => {
+                                let now = Instant::now();
+                                match state.stitcher.add_frame(&frame) {
+                                    StitchUpdate::Appended { .. } => {
+                                        state.auto_scroll.note_appended(now);
+                                        let _ = InvalidateRect(state.bar_hwnd, None, false);
+                                        sync_preview_window(state);
+                                    }
+                                    _ if state.auto_scroll.is_idle_timeout(now) => {
+                                        state.auto_scroll.stop();
+                                        let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
+                                        let _ = InvalidateRect(state.bar_hwnd, None, false);
+                                    }
+                                    _ => {}
+                                }
                             }
-                            match state.stitcher.add_frame(&frame) {
-                                StitchUpdate::Appended { .. } => {
-                                    state.auto_scroll.note_appended(now);
-                                    let _ = InvalidateRect(state.bar_hwnd, None, false);
-                                    sync_preview_window(state);
+                            Err(err) => {
+                                if !state.capture_err_logged {
+                                    state.capture_err_logged = true;
+                                    warn!("long screenshot capture_gdi failed: {err}");
                                 }
-                                _ if state.auto_scroll.is_idle_timeout(now) => {
-                                    state.auto_scroll.stop();
-                                    let _ = KillTimer(state.bar_hwnd, TIMER_ANIM);
-                                    let _ = InvalidateRect(state.bar_hwnd, None, false);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -1613,45 +1694,65 @@ mod tests {
     }
 
     #[test]
-    fn auto_scroll_driver_locks_smooth_mode_and_falls_back_without_oscillation() {
+    fn auto_scroll_driver_locks_smooth_mode_and_falls_back_to_send_input() {
         let t0 = Instant::now();
         let mut drv = AutoScrollDriver::new(t0);
         drv.start(t0);
 
         // 起步 2 帧柔和斜坡后立即进入 60Hz 均匀微步模式
-        assert_eq!(drv.next_wheel_step(t0), Some(6));
-        assert_eq!(drv.next_wheel_step(t0 + Duration::from_millis(16)), Some(8));
+        assert_eq!(drv.next_wheel_step(t0), Some(ScrollCommand::PostMessage(6)));
+        assert_eq!(
+            drv.next_wheel_step(t0 + Duration::from_millis(16)),
+            Some(ScrollCommand::PostMessage(8))
+        );
         assert_eq!(
             drv.next_wheel_step(t0 + Duration::from_millis(32)),
-            Some(SMOOTH_WHEEL_DELTA)
+            Some(ScrollCommand::PostMessage(SMOOTH_WHEEL_DELTA))
         );
 
-        // 检测到任意画面位移即永久锁定 Smooth 档位，即使超过 900ms 也不降档卡顿
-        drv.note_motion();
+        // 拼接实际产生位移后永久锁定 SmoothPost，即使超过 1050ms 也不降档卡顿
+        drv.note_appended();
         assert_eq!(
             drv.next_wheel_step(t0 + Duration::from_millis(2000)),
-            Some(SMOOTH_WHEEL_DELTA)
+            Some(ScrollCommand::PostMessage(SMOOTH_WHEEL_DELTA))
         );
 
-        // 传统控件若前 900ms / 1500ms 毫无位移，自动升级并在首次产生位移后锁定有效档位，不再震荡回退
+        // 忽略 PostMessage 的 Win10 窗口（如 UWP/微信/Firefox）依次升级至 CoarsePost 与 SendInput 兜底
         let mut legacy = AutoScrollDriver::new(t0);
         legacy.start(t0);
-        let mut hit_half = false;
-        let mut hit_full = false;
-        for tick in 1..=120 {
+        let mut hit_coarse_post = false;
+        let mut hit_send_input = false;
+        for tick in 1..=100 {
             let now = t0 + Duration::from_millis(tick * AUTO_SCROLL_TICK_MS);
-            if let Some(step) = legacy.next_wheel_step(now) {
-                if step == COARSE_HALF_DELTA {
-                    hit_half = true;
+            match legacy.next_wheel_step(now) {
+                Some(ScrollCommand::PostMessage(COARSE_FULL_DELTA)) => hit_coarse_post = true,
+                Some(ScrollCommand::SendInput(COARSE_FULL_DELTA)) => {
+                    hit_send_input = true;
+                    legacy.note_appended();
                 }
-                if step == COARSE_FULL_DELTA {
-                    hit_full = true;
-                    legacy.note_motion();
-                }
+                _ => {}
             }
         }
-        assert!(hit_half);
-        assert!(hit_full);
-        assert_eq!(legacy.locked_mode, Some(ScrollStepMode::CoarseFull));
+        assert!(hit_coarse_post);
+        assert!(hit_send_input);
+        assert_eq!(legacy.locked_mode, Some(ScrollStepMode::SendInputFallback));
+
+        // 若 PostMessage 连续投递失败（如 UIPI 或窗口过滤），立即切换至 SendInput 兜底
+        let mut blocked = AutoScrollDriver::new(t0);
+        blocked.start(t0);
+        blocked.note_post_failed();
+        blocked.note_post_failed();
+        blocked.note_post_failed();
+        let mut escalated = false;
+        for tick in 1..=12 {
+            if matches!(
+                blocked.next_wheel_step(t0 + Duration::from_millis(tick * AUTO_SCROLL_TICK_MS)),
+                Some(ScrollCommand::SendInput(COARSE_FULL_DELTA))
+            ) {
+                escalated = true;
+                break;
+            }
+        }
+        assert!(escalated);
     }
 }

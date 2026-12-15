@@ -5,17 +5,20 @@
 //! - 中央圆角点阵画布视口：未选中工具时直接拖拽平移与滚轮缩放；选中条带裁切/框选裁剪/矢量标注图标即进入对应编辑态；
 //! - 底部状态与工具栏：左侧显示实时缩放比例与像素尺寸，右侧集成条带裁切、框选裁剪、矢量标注、撤销/重做与贴图/保存/复制。
 
+use std::mem::size_of;
+use std::ptr::null_mut;
+
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
 
 use crate::canvas::{MosaicEffect, ShapeKind, ToolKind};
-use crate::floating_ui::{
-    blit_surface_with_overlay, draw_tooltip_card, measure_tooltip, toolbar_icon_color,
-};
+use crate::floating_ui::{draw_tooltip_card, measure_tooltip, toolbar_icon_color};
 use crate::icons::{
-    draw_crop_icon, draw_editor_brand_icon, draw_minimize_icon, draw_redo_icon,
-    draw_shape_ellipse_icon, draw_shape_rect_icon, draw_strip_cut_icon, draw_text_bold_icon,
-    draw_toolbar_icon_sized,
+    draw_app_icon, draw_crop_icon, draw_minimize_icon, draw_redo_icon, draw_shape_ellipse_icon,
+    draw_shape_rect_icon, draw_strip_cut_icon, draw_text_bold_icon, draw_toolbar_icon_sized,
 };
 use crate::render::Surface;
 use crate::session::ToolbarAction;
@@ -265,6 +268,37 @@ impl EditorLayout {
     pub fn is_titlebar_drag_area(&self, pt: PhysicalPoint) -> bool {
         pt.y >= 0 && pt.y < self.title_h && self.hit_test(pt).is_none()
     }
+
+    /// 仅原地刷新悬浮「裁剪」确认按钮的命中矩形，避免拖拽画布时每帧全量重建布局与测字。
+    pub fn sync_cut_confirm_button(&mut self, doc: &ImageEditorDoc) {
+        let next = doc.cut_confirm_button_rect(self.canvas_rect, self.scale);
+        let existing = self
+            .hits
+            .iter()
+            .position(|h| h.id == EditorControl::ConfirmCut);
+        match (existing, next) {
+            (Some(idx), Some(rect)) => self.hits[idx].rect = rect,
+            (Some(idx), None) => {
+                self.hits.remove(idx);
+            }
+            (None, Some(rect)) => {
+                self.hits.push(ControlHit {
+                    id: EditorControl::ConfirmCut,
+                    rect,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// 返回包含圆角画布框外缘 1px 抗锯齿描边在内的局部重绘矩形。
+    pub fn canvas_paint_rect(&self) -> PhysicalRect {
+        let x0 = (self.canvas_rect.x - 1).max(0);
+        let y0 = (self.canvas_rect.y - 1).max(0);
+        let x1 = (self.canvas_rect.right() + 1).min(self.width);
+        let y1 = (self.canvas_rect.bottom() + 1).min(self.height);
+        PhysicalRect::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
+    }
 }
 
 fn layout_strip_axis_bar(
@@ -397,16 +431,125 @@ fn layout_annotation_style_bar(
     pill_rect
 }
 
-/// 可见图像区标注合成缓存：仅在原图变更、标注内容变更或可见源区域变更时重建。
+/// 持久化 GDI 双缓冲位图：仅在窗口尺寸变化时重建 `DIBSection`，
+/// 避免每次鼠标拖拽 `WM_PAINT` 都反复向内核申请/释放多兆字节位图与整窗拷贝。
+pub struct EditorBackBuffer {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    prev: HGDIOBJ,
+    bits: *mut u8,
+    byte_len: usize,
+    width: i32,
+    height: i32,
+}
+
+impl EditorBackBuffer {
+    pub fn new(width: i32, height: i32) -> Result<Self, windows::core::Error> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let mut bits = null_mut();
+            let bitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => bmp,
+                Err(err) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(err);
+                }
+            };
+            let prev = SelectObject(mem_dc, bitmap);
+            Ok(Self {
+                mem_dc,
+                bitmap,
+                prev,
+                bits: bits as *mut u8,
+                byte_len: (width as usize) * (height as usize) * 4,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    pub fn mem_dc(&self) -> HDC {
+        self.mem_dc
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len) }
+    }
+
+    /// 仅将 `dirty` 矩形区域从持久化后备缓冲贴到窗口 DC。
+    pub fn present(&self, dst_hdc: HDC, dirty: PhysicalRect) {
+        let x0 = dirty.x.clamp(0, self.width);
+        let y0 = dirty.y.clamp(0, self.height);
+        let x1 = dirty.right().clamp(x0, self.width);
+        let y1 = dirty.bottom().clamp(y0, self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        unsafe {
+            let _ = BitBlt(
+                dst_hdc,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                self.mem_dc,
+                x0,
+                y0,
+                SRCCOPY,
+            );
+        }
+    }
+}
+
+impl Drop for EditorBackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.prev);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+/// 编辑器增量重绘范围：拖拽画布时跳过顶栏/底栏与全部矢量图标重绘，保持高帧率。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderScope {
+    Full,
+    CanvasOnly,
+}
+
+/// 带标注局部图块缓存：向四周预留平滑平移余量，避免带标注拖拽平移时每像素重建图块。
 #[derive(Default)]
-pub struct CompositeCache {
+struct AnnotationTileCache {
     frame_epoch: u64,
     canvas_fp: u64,
     src_rect: PhysicalRect,
     bgra: Vec<u8>,
 }
 
-impl CompositeCache {
+impl AnnotationTileCache {
     /// 返回 `(像素切片, 缓冲宽度, 缓冲高度, 缓冲左上角在原图中的偏移)`。
     fn ensure<'a>(
         &'a mut self,
@@ -422,282 +565,538 @@ impl CompositeCache {
             );
         }
         let fp = doc.canvas.render_fingerprint();
-        let vw = vis_src.width as usize;
-        let vh = vis_src.height as usize;
+        let cached_w = self.src_rect.width as usize;
+        let cached_h = self.src_rect.height as usize;
         if self.frame_epoch == doc.frame_epoch
             && self.canvas_fp == fp
-            && self.src_rect == vis_src
-            && self.bgra.len() == vw * vh * 4
+            && rect_contains(self.src_rect, vis_src)
+            && self.bgra.len() == cached_w * cached_h * 4
         {
-            return (&self.bgra, vw, vh, PhysicalPoint::new(vis_src.x, vis_src.y));
+            return (
+                &self.bgra,
+                cached_w,
+                cached_h,
+                PhysicalPoint::new(self.src_rect.x, self.src_rect.y),
+            );
         }
 
-        let byte_len = vw * vh * 4;
+        let img_w = doc.width() as i32;
+        let img_h = doc.height() as i32;
+        let vis_pixels = (vis_src.width as u64) * (vis_src.height as u64);
+        let pad = if vis_pixels <= 2_500_000 { 192 } else { 0 };
+        let tx0 = (vis_src.x - pad).clamp(0, (img_w - 1).max(0));
+        let ty0 = (vis_src.y - pad).clamp(0, (img_h - 1).max(0));
+        let tx1 = (vis_src.right() + pad).clamp((tx0 + 1).min(img_w), img_w);
+        let ty1 = (vis_src.bottom() + pad).clamp((ty0 + 1).min(img_h), img_h);
+        let tile_rect = PhysicalRect::new(
+            tx0,
+            ty0,
+            (tx1 - tx0).max(1) as u32,
+            (ty1 - ty0).max(1) as u32,
+        );
+
+        let tw = tile_rect.width as usize;
+        let th = tile_rect.height as usize;
+        let byte_len = tw * th * 4;
         if self.bgra.len() != byte_len {
             self.bgra.resize(byte_len, 0);
         }
         let full_stride = doc.width() as usize * 4;
-        let row_bytes = vw * 4;
-        for r in 0..vh {
-            let src_off = (vis_src.y as usize + r) * full_stride + vis_src.x as usize * 4;
+        let row_bytes = tw * 4;
+        for r in 0..th {
+            let src_off = (tile_rect.y as usize + r) * full_stride + tile_rect.x as usize * 4;
             let dst_off = r * row_bytes;
             self.bgra[dst_off..dst_off + row_bytes]
                 .copy_from_slice(&doc.frame.bgra[src_off..src_off + row_bytes]);
         }
-        let origin = PhysicalPoint::new(vis_src.x, vis_src.y);
+        let origin = PhysicalPoint::new(tile_rect.x, tile_rect.y);
         doc.canvas.render_onto(
             &mut self.bgra,
-            vw,
-            vh,
+            tw,
+            th,
             origin,
             None,
             Some(PhysicalPoint::new(0, 0)),
         );
         self.frame_epoch = doc.frame_epoch;
         self.canvas_fp = fp;
-        self.src_rect = vis_src;
-        (&self.bgra, vw, vh, origin)
+        self.src_rect = tile_rect;
+        (&self.bgra, tw, th, origin)
     }
 }
 
-/// 将完整图像编辑器帧光栅化并无闪烁双缓冲呈现到目标 HDC。
+/// 画布视口缩放结果缓存：平移拖拽时原地滚动已有像素，仅重采样新露出的边缘细条；
+/// 条带裁切/框选裁剪拖拽时 100% 命中零重采样直接拷贝。
+#[derive(Default)]
+struct ViewportImageCache {
+    valid: bool,
+    frame_epoch: u64,
+    canvas_fp: Option<u64>,
+    zoom_bits: u32,
+    canvas_rect: PhysicalRect,
+    sx: f32,
+    sy: f32,
+    img_vis: PhysicalRect,
+    bgra: Vec<u8>,
+}
+
+/// 重采样 X 轴查找表复用缓冲，避免每帧堆分配。
+#[derive(Default)]
+struct ResampleLuts {
+    box_x: Vec<(usize, usize)>,
+    bilinear_x: Vec<(usize, usize, u32)>,
+    nearest_x: Vec<usize>,
+}
+
+/// 图像编辑器渲染缓存集合（带标注图块缓存 + 视口滚动平移缓存 + X 轴采样表复用）。
+#[derive(Default)]
+pub struct CompositeCache {
+    tile: AnnotationTileCache,
+    viewport: ViewportImageCache,
+    luts: ResampleLuts,
+}
+
+#[inline]
+fn rect_contains(outer: PhysicalRect, inner: PhysicalRect) -> bool {
+    inner.width > 0
+        && inner.height > 0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+/// 计算矩形差集 `outer \ inner`，返回至多 4 个互不重叠的条带矩形。
+fn rect_difference(outer: PhysicalRect, inner: PhysicalRect) -> [Option<PhysicalRect>; 4] {
+    if outer.width == 0 || outer.height == 0 {
+        return [None; 4];
+    }
+    let Some(cut) = outer.intersect(&inner) else {
+        return [Some(outer), None, None, None];
+    };
+    let mut out = [None; 4];
+    let mut n = 0;
+    if cut.y > outer.y {
+        out[n] = Some(PhysicalRect::new(
+            outer.x,
+            outer.y,
+            outer.width,
+            (cut.y - outer.y) as u32,
+        ));
+        n += 1;
+    }
+    if cut.bottom() < outer.bottom() {
+        out[n] = Some(PhysicalRect::new(
+            outer.x,
+            cut.bottom(),
+            outer.width,
+            (outer.bottom() - cut.bottom()) as u32,
+        ));
+        n += 1;
+    }
+    if cut.x > outer.x {
+        out[n] = Some(PhysicalRect::new(
+            outer.x,
+            cut.y,
+            (cut.x - outer.x) as u32,
+            cut.height,
+        ));
+        n += 1;
+    }
+    if cut.right() < outer.right() {
+        out[n] = Some(PhysicalRect::new(
+            cut.right(),
+            cut.y,
+            (outer.right() - cut.right()) as u32,
+            cut.height,
+        ));
+    }
+    out
+}
+
+/// 将完整或局部图像编辑器帧光栅化到持久化双缓冲位图并叠加 DirectWrite 文本。
 #[allow(clippy::too_many_arguments)]
-pub fn render_editor_window(
-    hdc: HDC,
-    bgra: &mut [u8],
+pub fn render_editor_to_backbuffer(
+    backbuffer: &mut EditorBackBuffer,
     fonts: &FontSet,
     layout: &EditorLayout,
     doc: &ImageEditorDoc,
     cache: &mut CompositeCache,
     topmost: bool,
     hovered: Option<EditorControl>,
+    scope: RenderScope,
 ) {
     let w = layout.width;
     let h = layout.height;
     let s = layout.scale;
-    if w <= 0 || h <= 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+    if w <= 0 || h <= 0 || backbuffer.size() != (w, h) {
         return;
     }
 
-    let canvas_rc = layout.canvas_rect;
-    let canvas_r = 10.0 * s;
     let mut texts = Vec::with_capacity(16);
-
     {
-        let mut surface = Surface::new(w as usize, h as usize, bgra);
-        surface.fill_rect(0, 0, w, h, WHITE);
-
-        // 1. 中央圆角点阵画布背景
-        surface.fill_rounded_rect(canvas_rc, canvas_r, CANVAS_BG);
-        draw_dotted_grid(&mut surface, canvas_rc, s);
-
-        // 2. 图像投影与高质量缩放绘制（自动裁切在画布内）
-        let (sx, sy, sw, sh) = doc
-            .viewport
-            .image_screen_rect(canvas_rc, doc.width(), doc.height());
-        let img_screen_rc = PhysicalRect::new(
-            sx.floor() as i32,
-            sy.floor() as i32,
-            sw.ceil().max(1.0) as u32,
-            sh.ceil().max(1.0) as u32,
-        );
-        draw_image_shadow_clipped(&mut surface, img_screen_rc, canvas_rc);
-        blit_viewport_image(&mut surface, doc, cache, canvas_rc, sx, sy, sw, sh);
-
-        // 3. 条带裁切（红色半透明带 + 虚线边界）或框选裁剪遮罩
-        if let Some(sel) = doc
-            .strip
-            .filter(|st| st.is_valid(doc.width(), doc.height()))
-        {
-            draw_strip_cut_overlay(
-                &mut surface,
-                canvas_rc,
-                sx,
-                sy,
-                sw,
-                sh,
-                doc.viewport.zoom,
-                sel,
-                s,
-            );
-        } else if let Some(rc) = doc.crop_rect.filter(|r| r.width >= 8 && r.height >= 8) {
-            draw_rect_crop_overlay(
-                &mut surface,
-                canvas_rc,
-                img_screen_rc,
-                doc,
-                rc,
-                s,
-                &mut texts,
-            );
-        }
-
-        // 4. 清理画布四角外溢像素并描边圆角画布框
-        clip_rounded_corners_to_white(&mut surface, canvas_rc, canvas_r);
-        surface.stroke_rounded_rect(canvas_rc, canvas_r, 1.0, TOOLBAR_BORDER);
-
-        // 5. 悬浮白色圆角「裁剪」确认胶囊按钮（与参考图完全呼应）
-        if let Some(cut_hit) = layout
-            .hits
-            .iter()
-            .find(|h| h.id == EditorControl::ConfirmCut)
-        {
-            let is_hov = hovered == Some(EditorControl::ConfirmCut);
-            let pill_r = cut_hit.rect.height as f32 * 0.5;
-            surface.draw_soft_shadow(cut_hit.rect, pill_r, (2.5 * s).round() as i32);
-            surface.fill_rounded_rect(
-                cut_hit.rect,
-                pill_r,
-                if is_hov { TOOLBAR_ACTIVE } else { WHITE },
-            );
-            surface.stroke_rounded_rect(
-                cut_hit.rect,
-                pill_r,
-                1.0,
-                if is_hov { ACCENT } else { TOOLBAR_BORDER },
-            );
-            texts.push(TextRun {
-                x: cut_hit.rect.x,
-                y: cut_hit.rect.y,
-                width: cut_hit.rect.width as i32,
-                height: cut_hit.rect.height as i32,
-                text: "裁剪".into(),
-                style: TextStyle::UiBodySemibold,
-                align: TextAlign::Center,
-                color: if is_hov { ACCENT } else { TOOLBAR_ICON },
-            });
-        }
-
-        // 6. 悬浮二级选项条（选中条带裁切或标注工具时展示）
-        if let Some(bar_rc) = layout.style_bar_rect {
-            match doc.active_tool {
-                Some(EditorTool::StripCut) => {
-                    draw_strip_axis_bar(&mut surface, bar_rc, layout, doc, hovered, &mut texts);
-                }
-                Some(EditorTool::Annotate(kind)) => {
-                    draw_annotation_style_bar(
-                        &mut surface,
-                        bar_rc,
-                        layout,
-                        doc,
-                        kind,
-                        hovered,
-                        &mut texts,
-                    );
-                }
-                Some(EditorTool::RectCrop) | None => {}
-            }
-        }
-
-        // 7. 顶部自定义白底标题栏
-        let pad_x = (14.0 * s).round() as i32;
-        let brand_cx = pad_x as f32 + 10.0 * s;
-        let brand_cy = layout.title_h as f32 * 0.5;
-        draw_editor_brand_icon(&mut surface, brand_cx, brand_cy, 21.0 * s);
-
-        let title_x = pad_x + (26.0 * s).round() as i32;
-        let title_right = layout
-            .hits
-            .iter()
-            .find(|h| h.id == EditorControl::ToggleTopmost)
-            .map(|h| h.rect.x - (10.0 * s).round() as i32)
-            .unwrap_or(w - 120);
-        texts.push(TextRun {
-            x: title_x,
-            y: 0,
-            width: (title_right - title_x).max(60),
-            height: layout.title_h,
-            text: "图像编辑".into(),
-            style: TextStyle::UiBodySemibold,
-            align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
-        });
-
-        // 8. 底部状态信息（缩放比例 + 图像像素尺寸）与工具栏分组分隔线
-        let footer_y = h - layout.footer_h;
-        let zoom_hit = layout
-            .hits
-            .iter()
-            .find(|hit| hit.id == EditorControl::ZoomReset);
-        if let Some(zh) = zoom_hit {
-            let z_hov = hovered == Some(EditorControl::ZoomReset);
-            if z_hov {
-                surface.fill_rounded_rect(zh.rect, 6.0 * s, TOOLBAR_HOVER);
-            }
-            texts.push(TextRun {
-                x: zh.rect.x,
-                y: footer_y,
-                width: zh.rect.width as i32,
-                height: layout.footer_h,
-                text: format!("缩放: {}%", doc.viewport.zoom_percent()),
-                style: TextStyle::UiRegular,
-                align: TextAlign::Center,
-                color: if z_hov { ACCENT } else { TEXT_MUTED },
-            });
-            let dim_x = zh.rect.right() + (12.0 * s).round() as i32;
-            texts.push(TextRun {
-                x: dim_x,
-                y: footer_y,
-                width: (180.0 * s).round() as i32,
-                height: layout.footer_h,
-                text: format!("尺寸: {} x {}", doc.width(), doc.height()),
-                style: TextStyle::UiRegular,
-                align: TextAlign::Left,
-                color: TEXT_MUTED,
-            });
-        }
-
-        let div_y = footer_y + (13.0 * s).round() as i32;
-        let div_h = (layout.footer_h - (26.0 * s).round() as i32).max(12);
-        for &dx in &layout.dividers {
-            surface.fill_rect(dx, div_y, 1, div_h, TOOLBAR_BORDER);
-        }
-
-        // 9. 绘制顶部窗口按钮与底部全部图标按钮
-        draw_chrome_and_toolbar_buttons(&mut surface, layout, doc, topmost, hovered);
-
-        // 10. 无边框窗口细外边框（浅色桌面下边界更利落）
-        surface.stroke_rounded_rect(
-            PhysicalRect::new(0, 0, w as u32, h as u32),
-            8.0 * s,
-            1.0,
-            TOOLBAR_BORDER,
+        let mut surface = Surface::new(w as usize, h as usize, backbuffer.pixels_mut());
+        rasterize_editor_pixels(
+            &mut surface,
+            layout,
+            doc,
+            cache,
+            topmost,
+            hovered,
+            scope,
+            &mut texts,
         );
     }
 
-    // 顶层叠加层：绘制当前悬停按钮的白底圆角按键提示气泡，彻底避免被正文文本覆盖
-    let tooltip_target = hovered.and_then(|id| {
-        let (label, keys) = id.tooltip_parts(topmost)?;
-        let hit = layout.hits.iter().find(|h| h.id == id)?;
-        Some((hit.rect, label, keys))
-    });
+    if !texts.is_empty() {
+        fonts.draw_runs(backbuffer.mem_dc(), &texts);
+    }
 
-    blit_surface_with_overlay(hdc, w, h, bgra, fonts, &texts, |surface, overlay_texts| {
+    if scope == RenderScope::Full {
+        let tooltip_target = hovered.and_then(|id| {
+            let (label, keys) = id.tooltip_parts(topmost)?;
+            let hit = layout.hits.iter().find(|h| h.id == id)?;
+            Some((hit.rect, label, keys))
+        });
         if let Some((btn_rc, label, keys)) = tooltip_target {
-            let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, s);
-            let gap = (6.0 * s).round() as i32;
-            let tx =
-                (btn_rc.x + btn_rc.width as i32 / 2 - tip_w / 2).clamp(8, (w - tip_w - 8).max(8));
-            let ty = if btn_rc.y - gap - tip_h >= 6 {
-                btn_rc.y - gap - tip_h
-            } else {
-                (btn_rc.bottom() + gap).min((h - tip_h - 6).max(6))
-            };
-            let tip_rc = PhysicalRect::new(tx, ty, tip_w as u32, tip_h as u32);
-            draw_tooltip_card(surface, tip_rc, label, keys, s, true, overlay_texts);
+            let mut overlay_texts = Vec::with_capacity(4);
+            {
+                let mut surface = Surface::new(w as usize, h as usize, backbuffer.pixels_mut());
+                let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, s);
+                let gap = (6.0 * s).round() as i32;
+                let tx = (btn_rc.x + btn_rc.width as i32 / 2 - tip_w / 2)
+                    .clamp(8, (w - tip_w - 8).max(8));
+                let ty = if btn_rc.y - gap - tip_h >= 6 {
+                    btn_rc.y - gap - tip_h
+                } else {
+                    (btn_rc.bottom() + gap).min((h - tip_h - 6).max(6))
+                };
+                let tip_rc = PhysicalRect::new(tx, ty, tip_w as u32, tip_h as u32);
+                draw_tooltip_card(
+                    &mut surface,
+                    tip_rc,
+                    label,
+                    keys,
+                    s,
+                    true,
+                    &mut overlay_texts,
+                );
+            }
+            if !overlay_texts.is_empty() {
+                fonts.draw_runs(backbuffer.mem_dc(), &overlay_texts);
+            }
         }
-    });
+    }
 }
 
-fn draw_dotted_grid(surface: &mut Surface<'_>, rc: PhysicalRect, scale: f32) {
+#[allow(clippy::too_many_arguments)]
+fn rasterize_editor_pixels(
+    surface: &mut Surface<'_>,
+    layout: &EditorLayout,
+    doc: &ImageEditorDoc,
+    cache: &mut CompositeCache,
+    topmost: bool,
+    hovered: Option<EditorControl>,
+    scope: RenderScope,
+    texts: &mut Vec<TextRun>,
+) {
+    let w = layout.width;
+    let h = layout.height;
+    let s = layout.scale;
+    let canvas_rc = layout.canvas_rect;
+    let canvas_r = 10.0 * s;
+
+    match scope {
+        RenderScope::Full => {
+            surface.fill_rect(0, 0, w, h, WHITE);
+        }
+        RenderScope::CanvasOnly => {
+            // 先用纯白清理画布框外缘 1px 描边环，防止重复抗锯齿叠加变深。
+            let paint_rc = layout.canvas_paint_rect();
+            for halo in rect_difference(paint_rc, canvas_rc).into_iter().flatten() {
+                surface.fill_rect(halo.x, halo.y, halo.width as i32, halo.height as i32, WHITE);
+            }
+        }
+    }
+
+    // 1. 中央圆角点阵画布背景（跳过被不透明图像完全覆盖的内部区域，显著减少大窗过绘）
+    let (sx, sy, sw, sh) = doc
+        .viewport
+        .image_screen_rect(canvas_rc, doc.width(), doc.height());
+    let img_screen_rc = PhysicalRect::new(
+        sx.floor() as i32,
+        sy.floor() as i32,
+        sw.ceil().max(1.0) as u32,
+        sh.ceil().max(1.0) as u32,
+    );
+    let opaque_img_vis = viewport_opaque_rect(
+        canvas_rc,
+        surface.width() as i32,
+        surface.height() as i32,
+        sx,
+        sy,
+        sw,
+        sh,
+        doc.viewport.zoom,
+        doc.width() as i32,
+        doc.height() as i32,
+    );
+
+    if let Some(ov) = opaque_img_vis {
+        for strip in rect_difference(canvas_rc, ov).into_iter().flatten() {
+            surface.fill_rect(
+                strip.x,
+                strip.y,
+                strip.width as i32,
+                strip.height as i32,
+                CANVAS_BG,
+            );
+        }
+    } else {
+        surface.fill_rect(
+            canvas_rc.x,
+            canvas_rc.y,
+            canvas_rc.width as i32,
+            canvas_rc.height as i32,
+            CANVAS_BG,
+        );
+    }
+    draw_dotted_grid(surface, canvas_rc, opaque_img_vis, s);
+
+    // 2. 图像外投影（仅绘四周外露细条，跳过图像内部）与高质量缩放绘制
+    draw_image_shadow_clipped(surface, img_screen_rc, canvas_rc, opaque_img_vis);
+    blit_viewport_image(surface, doc, cache, canvas_rc, sx, sy, sw, sh);
+
+    // 3. 条带裁切（红色半透明带 + 虚线边界）或框选裁剪遮罩
+    if let Some(sel) = doc
+        .strip
+        .filter(|st| st.is_valid(doc.width(), doc.height()))
+    {
+        draw_strip_cut_overlay(
+            surface,
+            canvas_rc,
+            sx,
+            sy,
+            sw,
+            sh,
+            doc.viewport.zoom,
+            sel,
+            s,
+        );
+    } else if let Some(rc) = doc.crop_rect.filter(|r| r.width >= 8 && r.height >= 8) {
+        draw_rect_crop_overlay(surface, canvas_rc, img_screen_rc, doc, rc, s, texts);
+    }
+
+    // 4. 清理画布四角外溢像素并描边圆角画布框
+    clip_rounded_corners_to_white(surface, canvas_rc, canvas_r);
+    surface.stroke_rounded_rect(canvas_rc, canvas_r, 1.0, TOOLBAR_BORDER);
+
+    // 5. 悬浮白色圆角「裁剪」确认胶囊按钮
+    if let Some(cut_hit) = layout
+        .hits
+        .iter()
+        .find(|h| h.id == EditorControl::ConfirmCut)
+    {
+        let is_hov = hovered == Some(EditorControl::ConfirmCut);
+        let pill_r = cut_hit.rect.height as f32 * 0.5;
+        surface.draw_soft_shadow(cut_hit.rect, pill_r, (2.5 * s).round() as i32);
+        surface.fill_rounded_rect(
+            cut_hit.rect,
+            pill_r,
+            if is_hov { TOOLBAR_ACTIVE } else { WHITE },
+        );
+        surface.stroke_rounded_rect(
+            cut_hit.rect,
+            pill_r,
+            1.0,
+            if is_hov { ACCENT } else { TOOLBAR_BORDER },
+        );
+        texts.push(TextRun {
+            x: cut_hit.rect.x,
+            y: cut_hit.rect.y,
+            width: cut_hit.rect.width as i32,
+            height: cut_hit.rect.height as i32,
+            text: "裁剪".into(),
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Center,
+            color: if is_hov { ACCENT } else { TOOLBAR_ICON },
+        });
+    }
+
+    // 6. 悬浮二级选项条（选中条带裁切或标注工具时展示）
+    if let Some(bar_rc) = layout.style_bar_rect {
+        match doc.active_tool {
+            Some(EditorTool::StripCut) => {
+                draw_strip_axis_bar(surface, bar_rc, layout, doc, hovered, texts);
+            }
+            Some(EditorTool::Annotate(kind)) => {
+                draw_annotation_style_bar(surface, bar_rc, layout, doc, kind, hovered, texts);
+            }
+            Some(EditorTool::RectCrop) | None => {}
+        }
+    }
+
+    if scope == RenderScope::CanvasOnly {
+        return;
+    }
+
+    // 7. 顶部自定义白底标题栏（绘制真实 RustPin 应用图标，与调色板和任务栏统一）
+    let pad_x = (14.0 * s).round() as i32;
+    let icon_sz = (22.0 * s).round() as i32;
+    let icon_rect = PhysicalRect::new(
+        pad_x,
+        (layout.title_h - icon_sz) / 2,
+        icon_sz as u32,
+        icon_sz as u32,
+    );
+    draw_app_icon(surface, icon_rect);
+
+    let title_x = icon_rect.right() + (8.0 * s).round() as i32;
+    let title_right = layout
+        .hits
+        .iter()
+        .find(|h| h.id == EditorControl::ToggleTopmost)
+        .map(|h| h.rect.x - (10.0 * s).round() as i32)
+        .unwrap_or(w - 120);
+    texts.push(TextRun {
+        x: title_x,
+        y: 0,
+        width: (title_right - title_x).max(60),
+        height: layout.title_h,
+        text: "图像编辑".into(),
+        style: TextStyle::UiBodySemibold,
+        align: TextAlign::LeftEllipsis,
+        color: TOOLBAR_ICON,
+    });
+
+    // 8. 底部状态信息（缩放比例 + 图像像素尺寸）与工具栏分组分隔线
+    let footer_y = h - layout.footer_h;
+    let zoom_hit = layout
+        .hits
+        .iter()
+        .find(|hit| hit.id == EditorControl::ZoomReset);
+    if let Some(zh) = zoom_hit {
+        let z_hov = hovered == Some(EditorControl::ZoomReset);
+        if z_hov {
+            surface.fill_rounded_rect(zh.rect, 6.0 * s, TOOLBAR_HOVER);
+        }
+        texts.push(TextRun {
+            x: zh.rect.x,
+            y: footer_y,
+            width: zh.rect.width as i32,
+            height: layout.footer_h,
+            text: format!("缩放: {}%", doc.viewport.zoom_percent()),
+            style: TextStyle::UiRegular,
+            align: TextAlign::Center,
+            color: if z_hov { ACCENT } else { TEXT_MUTED },
+        });
+        let dim_x = zh.rect.right() + (12.0 * s).round() as i32;
+        texts.push(TextRun {
+            x: dim_x,
+            y: footer_y,
+            width: (180.0 * s).round() as i32,
+            height: layout.footer_h,
+            text: format!("尺寸: {} x {}", doc.width(), doc.height()),
+            style: TextStyle::UiRegular,
+            align: TextAlign::Left,
+            color: TEXT_MUTED,
+        });
+    }
+
+    let div_y = footer_y + (13.0 * s).round() as i32;
+    let div_h = (layout.footer_h - (26.0 * s).round() as i32).max(12);
+    for &dx in &layout.dividers {
+        surface.fill_rect(dx, div_y, 1, div_h, TOOLBAR_BORDER);
+    }
+
+    // 9. 绘制顶部窗口按钮与底部全部图标按钮
+    draw_chrome_and_toolbar_buttons(surface, layout, doc, topmost, hovered);
+
+    // 10. 无边框窗口细外边框（浅色桌面下边界更利落）
+    surface.stroke_rounded_rect(
+        PhysicalRect::new(0, 0, w as u32, h as u32),
+        8.0 * s,
+        1.0,
+        TOOLBAR_BORDER,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport_opaque_rect(
+    canvas_rc: PhysicalRect,
+    surf_w: i32,
+    surf_h: i32,
+    sx: f32,
+    sy: f32,
+    sw: f32,
+    sh: f32,
+    zoom: f32,
+    img_w: i32,
+    img_h: i32,
+) -> Option<PhysicalRect> {
+    if img_w <= 0 || img_h <= 0 || sw <= 0.5 || sh <= 0.5 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = if (zoom - 1.0).abs() < 0.004 {
+        let ix = sx.round() as i32;
+        let iy = sy.round() as i32;
+        (
+            ix.max(canvas_rc.x).max(0),
+            iy.max(canvas_rc.y).max(0),
+            (ix + img_w).min(canvas_rc.right()).min(surf_w),
+            (iy + img_h).min(canvas_rc.bottom()).min(surf_h),
+        )
+    } else {
+        (
+            (sx.floor() as i32).max(canvas_rc.x).max(0),
+            (sy.floor() as i32).max(canvas_rc.y).max(0),
+            (sx + sw)
+                .ceil()
+                .min(canvas_rc.right() as f32)
+                .min(surf_w as f32) as i32,
+            (sy + sh)
+                .ceil()
+                .min(canvas_rc.bottom() as f32)
+                .min(surf_h as f32) as i32,
+        )
+    };
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(PhysicalRect::new(
+            x0,
+            y0,
+            (x1 - x0) as u32,
+            (y1 - y0) as u32,
+        ))
+    }
+}
+
+fn draw_dotted_grid(
+    surface: &mut Surface<'_>,
+    rc: PhysicalRect,
+    skip: Option<PhysicalRect>,
+    scale: f32,
+) {
     let step = (14.0 * scale).round().max(10.0) as i32;
     let dot_sz = (1.6 * scale).round().clamp(1.0, 3.0) as i32;
     let x0 = rc.x + step / 2;
     let y0 = rc.y + step / 2;
     let mut y = y0;
     while y + dot_sz < rc.bottom() - 2 {
+        let y_inside = skip.is_some_and(|s| y >= s.y && y + dot_sz <= s.bottom());
         let mut x = x0;
         while x + dot_sz < rc.right() - 2 {
+            if y_inside {
+                if let Some(s) = skip {
+                    if x >= s.x && x + dot_sz <= s.right() {
+                        let dist = s.right() - dot_sz - x;
+                        let skip_cols = dist / step + 1;
+                        x += skip_cols * step;
+                        continue;
+                    }
+                }
+            }
             surface.fill_rect(x, y, dot_sz, dot_sz, CANVAS_DOT);
             x += step;
         }
@@ -709,6 +1108,7 @@ fn draw_image_shadow_clipped(
     surface: &mut Surface<'_>,
     img_rc: PhysicalRect,
     canvas_rc: PhysicalRect,
+    opaque_img_vis: Option<PhysicalRect>,
 ) {
     for (expand, alpha) in [(5, 10u8), (2, 16u8), (1, 22u8)] {
         let sr = PhysicalRect::new(
@@ -718,14 +1118,211 @@ fn draw_image_shadow_clipped(
             img_rc.height.saturating_add((expand * 2) as u32),
         );
         if let Some(vis) = sr.intersect(&canvas_rc) {
-            surface.fill_rect(
-                vis.x,
-                vis.y,
-                vis.width as i32,
-                vis.height as i32,
-                Rgba::new(0x0F, 0x17, 0x2A, alpha),
-            );
+            let color = Rgba::new(0x0F, 0x17, 0x2A, alpha);
+            if let Some(ov) = opaque_img_vis {
+                for strip in rect_difference(vis, ov).into_iter().flatten() {
+                    surface.fill_rect(
+                        strip.x,
+                        strip.y,
+                        strip.width as i32,
+                        strip.height as i32,
+                        color,
+                    );
+                }
+            } else {
+                surface.fill_rect(vis.x, vis.y, vis.width as i32, vis.height as i32, color);
+            }
         }
+    }
+}
+
+#[inline]
+fn avg4_bgra_u32(a0: u32, a1: u32, b0: u32, b1: u32) -> u32 {
+    let rb = (((a0 & 0x00FF_00FF)
+        + (a1 & 0x00FF_00FF)
+        + (b0 & 0x00FF_00FF)
+        + (b1 & 0x00FF_00FF)
+        + 0x0002_0002)
+        >> 2)
+        & 0x00FF_00FF;
+    let g = (((a0 & 0x0000_FF00)
+        + (a1 & 0x0000_FF00)
+        + (b0 & 0x0000_FF00)
+        + (b1 & 0x0000_FF00)
+        + 0x0000_0200)
+        >> 2)
+        & 0x0000_FF00;
+    rb | g | 0xFF00_0000
+}
+
+#[inline]
+fn lerp_bgra_u32(a: u32, b: u32, w: u32) -> u32 {
+    let iw = 256 - w;
+    let rb = (((a & 0x00FF_00FF) * iw + (b & 0x00FF_00FF) * w + 0x0080_0080) >> 8) & 0x00FF_00FF;
+    let g = ((((a >> 8) & 0xFF) * iw + ((b >> 8) & 0xFF) * w + 128) >> 8) << 8;
+    rb | g
+}
+
+/// 将指定屏幕矩形 `region` 内的缩放图像重采样写入 `dst_buf`（其坐标系原点位于 `buf_origin`）。
+#[allow(clippy::too_many_arguments)]
+fn resample_region_into(
+    dst_buf: &mut [u8],
+    dst_stride_px: usize,
+    buf_origin: PhysicalPoint,
+    region: PhysicalRect,
+    doc: &ImageEditorDoc,
+    tile: &mut AnnotationTileCache,
+    luts: &mut ResampleLuts,
+    sx: f32,
+    sy: f32,
+    zoom: f32,
+) {
+    let img_w = doc.width() as i32;
+    let img_h = doc.height() as i32;
+    let dst_x0 = region.x;
+    let dst_y0 = region.y;
+    let dst_x1 = region.right();
+    let dst_y1 = region.bottom();
+    if img_w <= 0 || img_h <= 0 || dst_x1 <= dst_x0 || dst_y1 <= dst_y0 {
+        return;
+    }
+
+    let inv_zoom = 1.0 / zoom;
+    let margin = if zoom < 0.996 {
+        ((inv_zoom * 0.35).max(0.25).ceil() as i32 + 2).max(2)
+    } else {
+        2
+    };
+    let src_x0 = (((dst_x0 as f32 - sx) * inv_zoom).floor() as i32 - margin).clamp(0, img_w - 1);
+    let src_y0 = (((dst_y0 as f32 - sy) * inv_zoom).floor() as i32 - margin).clamp(0, img_h - 1);
+    let src_x1 =
+        (((dst_x1 as f32 - sx) * inv_zoom).ceil() as i32 + margin).clamp(src_x0 + 1, img_w);
+    let src_y1 =
+        (((dst_y1 as f32 - sy) * inv_zoom).ceil() as i32 + margin).clamp(src_y0 + 1, img_h);
+    let vis_src = PhysicalRect::new(
+        src_x0,
+        src_y0,
+        (src_x1 - src_x0) as u32,
+        (src_y1 - src_y0) as u32,
+    );
+
+    let (src_bgra, src_w, src_h, src_origin) = tile.ensure(doc, vis_src);
+    let max_lx = (src_w as i32 - 1).max(0);
+    let max_ly = (src_h as i32 - 1).max(0);
+    let src_px = src_bgra.as_chunks::<4>().0;
+    let dst_px = dst_buf.as_chunks_mut::<4>().0;
+    let local_x0 = (dst_x0 - buf_origin.x) as usize;
+    let span_w = (dst_x1 - dst_x0) as usize;
+
+    if zoom < 0.996 {
+        // 缩小视图：2×2 区域盒滤波 + X 轴预计算查找表 + SWAR u32 打包均值。
+        let half_span = (inv_zoom * 0.35).max(0.25);
+        luts.box_x.clear();
+        luts.box_x.reserve(span_w);
+        for px in dst_x0..dst_x1 {
+            let cx = (px as f32 + 0.5 - sx) * inv_zoom - src_origin.x as f32;
+            let x_a = (cx - half_span).floor().clamp(0.0, max_lx as f32) as usize;
+            let x_b = (cx + half_span).floor().clamp(0.0, max_lx as f32) as usize;
+            luts.box_x.push((x_a, x_b));
+        }
+
+        for py in dst_y0..dst_y1 {
+            let cy = (py as f32 + 0.5 - sy) * inv_zoom - src_origin.y as f32;
+            let y_a = (cy - half_span).floor().clamp(0.0, max_ly as f32) as usize;
+            let y_b = (cy + half_span).floor().clamp(0.0, max_ly as f32) as usize;
+            let row_a = &src_px[y_a * src_w..(y_a + 1) * src_w];
+            let row_b = &src_px[y_b * src_w..(y_b + 1) * src_w];
+            let dst_row_start = (py - buf_origin.y) as usize * dst_stride_px + local_x0;
+            let dst_row = &mut dst_px[dst_row_start..dst_row_start + span_w];
+
+            for (out_px, &(xa, xb)) in dst_row.iter_mut().zip(luts.box_x.iter()) {
+                let a0 = u32::from_le_bytes(row_a[xa]);
+                let a1 = u32::from_le_bytes(row_a[xb]);
+                let b0 = u32::from_le_bytes(row_b[xa]);
+                let b1 = u32::from_le_bytes(row_b[xb]);
+                *out_px = avg4_bgra_u32(a0, a1, b0, b1).to_le_bytes();
+            }
+        }
+    } else if zoom < 2.2 {
+        // 中等放大（100%–220%）：可分离双线性插值 + X 轴预计算查找表 + SWAR u32。
+        luts.bilinear_x.clear();
+        luts.bilinear_x.reserve(span_w);
+        for px in dst_x0..dst_x1 {
+            let fx = ((px as f32 + 0.5 - sx) * inv_zoom - 0.5 - src_origin.x as f32)
+                .clamp(0.0, max_lx as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_lx as usize);
+            let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+            luts.bilinear_x.push((x0, x1, wx));
+        }
+
+        for py in dst_y0..dst_y1 {
+            let fy = ((py as f32 + 0.5 - sy) * inv_zoom - 0.5 - src_origin.y as f32)
+                .clamp(0.0, max_ly as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(max_ly as usize);
+            let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+            let row0 = &src_px[y0 * src_w..(y0 + 1) * src_w];
+            let row1 = &src_px[y1 * src_w..(y1 + 1) * src_w];
+            let dst_row_start = (py - buf_origin.y) as usize * dst_stride_px + local_x0;
+            let dst_row = &mut dst_px[dst_row_start..dst_row_start + span_w];
+
+            for (out_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(luts.bilinear_x.iter()) {
+                let top = lerp_bgra_u32(
+                    u32::from_le_bytes(row0[x0]),
+                    u32::from_le_bytes(row0[x1]),
+                    wx,
+                );
+                let bot = lerp_bgra_u32(
+                    u32::from_le_bytes(row1[x0]),
+                    u32::from_le_bytes(row1[x1]),
+                    wx,
+                );
+                *out_px = (lerp_bgra_u32(top, bot, wy) | 0xFF00_0000).to_le_bytes();
+            }
+        }
+    } else {
+        // 高倍放大（>= 220%）：保留清晰像素边界 + X 轴查找表加速拷贝。
+        luts.nearest_x.clear();
+        luts.nearest_x.reserve(span_w);
+        for px in dst_x0..dst_x1 {
+            let lx = (((px as f32 + 0.5 - sx) * inv_zoom).floor() as i32 - src_origin.x)
+                .clamp(0, max_lx) as usize;
+            luts.nearest_x.push(lx);
+        }
+
+        for py in dst_y0..dst_y1 {
+            let ly = (((py as f32 + 0.5 - sy) * inv_zoom).floor() as i32 - src_origin.y)
+                .clamp(0, max_ly) as usize;
+            let s_row = &src_px[ly * src_w..(ly + 1) * src_w];
+            let dst_row_start = (py - buf_origin.y) as usize * dst_stride_px + local_x0;
+            let dst_row = &mut dst_px[dst_row_start..dst_row_start + span_w];
+
+            for (out_px, &lx) in dst_row.iter_mut().zip(luts.nearest_x.iter()) {
+                let p = s_row[lx];
+                *out_px = [p[0], p[1], p[2], 255];
+            }
+        }
+    }
+}
+
+fn copy_cached_viewport_to_surface(
+    surface: &mut Surface<'_>,
+    vc_bgra: &[u8],
+    canvas_rc: PhysicalRect,
+    dst_rect: PhysicalRect,
+) {
+    let vc_stride = canvas_rc.width as usize * 4;
+    let surf_stride = surface.width() * 4;
+    let dst_buf = surface.pixels_mut();
+    let row_bytes = dst_rect.width as usize * 4;
+    let local_x = (dst_rect.x - canvas_rc.x) as usize * 4;
+    let dst_x = dst_rect.x as usize * 4;
+    for py in dst_rect.y..dst_rect.bottom() {
+        let src_off = (py - canvas_rc.y) as usize * vc_stride + local_x;
+        let dst_off = py as usize * surf_stride + dst_x;
+        dst_buf[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&vc_bgra[src_off..src_off + row_bytes]);
     }
 }
 
@@ -747,51 +1344,48 @@ fn blit_viewport_image(
         return;
     }
 
-    let dst_x0 = (sx.floor() as i32).max(canvas_rc.x).max(0);
-    let dst_y0 = (sy.floor() as i32).max(canvas_rc.y).max(0);
-    let dst_x1 = (sx + sw)
-        .ceil()
-        .min(canvas_rc.right() as f32)
-        .min(surface.width() as f32) as i32;
-    let dst_y1 = (sy + sh)
-        .ceil()
-        .min(canvas_rc.bottom() as f32)
-        .min(surface.height() as f32) as i32;
-    if dst_x1 <= dst_x0 || dst_y1 <= dst_y0 {
-        return;
-    }
-
     let zoom = doc.viewport.zoom;
-    let inv_zoom = 1.0 / zoom;
-    let src_x0 = (((dst_x0 as f32 - sx) * inv_zoom).floor() as i32 - 2).clamp(0, img_w - 1);
-    let src_y0 = (((dst_y0 as f32 - sy) * inv_zoom).floor() as i32 - 2).clamp(0, img_h - 1);
-    let src_x1 = (((dst_x1 as f32 - sx) * inv_zoom).ceil() as i32 + 2).clamp(src_x0 + 1, img_w);
-    let src_y1 = (((dst_y1 as f32 - sy) * inv_zoom).ceil() as i32 + 2).clamp(src_y0 + 1, img_h);
-    let vis_src = PhysicalRect::new(
-        src_x0,
-        src_y0,
-        (src_x1 - src_x0) as u32,
-        (src_y1 - src_y0) as u32,
-    );
-
-    let (src_bgra, src_w, src_h, src_origin) = cache.ensure(doc, vis_src);
-    let max_lx = (src_w as i32 - 1).max(0);
-    let max_ly = (src_h as i32 - 1).max(0);
     let surf_w = surface.width();
-    let dst_buf = surface.pixels_mut();
+    let surf_h = surface.height();
 
     if (zoom - 1.0).abs() < 0.004 {
-        // 100% 原尺寸：整行零插值直接拷贝
+        // 100% 原尺寸：整行零插值直接拷贝，无需经过视口重采样缓存。
+        let Some(dst_rect) = viewport_opaque_rect(
+            canvas_rc,
+            surf_w as i32,
+            surf_h as i32,
+            sx,
+            sy,
+            sw,
+            sh,
+            zoom,
+            img_w,
+            img_h,
+        ) else {
+            return;
+        };
         let ix_base = sx.round() as i32;
         let iy_base = sy.round() as i32;
-        for py in dst_y0..dst_y1 {
+        let src_x0 = (dst_rect.x - ix_base).clamp(0, img_w - 1);
+        let src_y0 = (dst_rect.y - iy_base).clamp(0, img_h - 1);
+        let src_x1 = (dst_rect.right() - ix_base).clamp(src_x0 + 1, img_w);
+        let src_y1 = (dst_rect.bottom() - iy_base).clamp(src_y0 + 1, img_h);
+        let vis_src = PhysicalRect::new(
+            src_x0,
+            src_y0,
+            (src_x1 - src_x0) as u32,
+            (src_y1 - src_y0) as u32,
+        );
+        let (src_bgra, src_w, src_h, src_origin) = cache.tile.ensure(doc, vis_src);
+        let dst_buf = surface.pixels_mut();
+        for py in dst_rect.y..dst_rect.bottom() {
             let gy = py - iy_base;
             if gy < src_origin.y || gy >= src_origin.y + src_h as i32 {
                 continue;
             }
             let ly = (gy - src_origin.y) as usize;
-            let gx0 = (dst_x0 - ix_base).max(src_origin.x);
-            let gx1 = (dst_x1 - ix_base).min(src_origin.x + src_w as i32);
+            let gx0 = (dst_rect.x - ix_base).max(src_origin.x);
+            let gx1 = (dst_rect.right() - ix_base).min(src_origin.x + src_w as i32);
             if gx1 <= gx0 {
                 continue;
             }
@@ -807,114 +1401,132 @@ fn blit_viewport_image(
         return;
     }
 
-    if zoom < 0.996 {
-        // 缩小视图：2×2 区域盒滤波，显著提升长截图网页文字在 40%~80% 缩放下的清晰度
-        let half_span = (inv_zoom * 0.35).max(0.25);
-        for py in dst_y0..dst_y1 {
-            let cy = (py as f32 + 0.5 - sy) * inv_zoom - src_origin.y as f32;
-            let y_a = (cy - half_span).floor().clamp(0.0, max_ly as f32) as usize;
-            let y_b = (cy + half_span).floor().clamp(0.0, max_ly as f32) as usize;
-            let row_a = y_a * src_w * 4;
-            let row_b = y_b * src_w * 4;
-            let dst_row = py as usize * surf_w * 4;
+    let Some(dst_rect) = viewport_opaque_rect(
+        canvas_rc,
+        surf_w as i32,
+        surf_h as i32,
+        sx,
+        sy,
+        sw,
+        sh,
+        zoom,
+        img_w,
+        img_h,
+    ) else {
+        return;
+    };
 
-            for px in dst_x0..dst_x1 {
-                let cx = (px as f32 + 0.5 - sx) * inv_zoom - src_origin.x as f32;
-                let x_a = (cx - half_span).floor().clamp(0.0, max_lx as f32) as usize * 4;
-                let x_b = (cx + half_span).floor().clamp(0.0, max_lx as f32) as usize * 4;
-                let p00 = row_a + x_a;
-                let p10 = row_a + x_b;
-                let p01 = row_b + x_a;
-                let p11 = row_b + x_b;
-                let d = dst_row + px as usize * 4;
-                dst_buf[d] = ((src_bgra[p00] as u16
-                    + src_bgra[p10] as u16
-                    + src_bgra[p01] as u16
-                    + src_bgra[p11] as u16
-                    + 2)
-                    >> 2) as u8;
-                dst_buf[d + 1] = ((src_bgra[p00 + 1] as u16
-                    + src_bgra[p10 + 1] as u16
-                    + src_bgra[p01 + 1] as u16
-                    + src_bgra[p11 + 1] as u16
-                    + 2)
-                    >> 2) as u8;
-                dst_buf[d + 2] = ((src_bgra[p00 + 2] as u16
-                    + src_bgra[p10 + 2] as u16
-                    + src_bgra[p01 + 2] as u16
-                    + src_bgra[p11 + 2] as u16
-                    + 2)
-                    >> 2) as u8;
-                dst_buf[d + 3] = 255;
-            }
-        }
-    } else if zoom < 2.2 {
-        // 中等放大（100%–220%）：双线性平滑插值，避免文字边缘锯齿抖动
-        for py in dst_y0..dst_y1 {
-            let fy = ((py as f32 + 0.5 - sy) * inv_zoom - 0.5 - src_origin.y as f32)
-                .clamp(0.0, max_ly as f32);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(max_ly as usize);
-            let wy = ((fy - y0 as f32) * 256.0).round() as u32;
-            let iwy = 256 - wy;
-            let row0 = y0 * src_w * 4;
-            let row1 = y1 * src_w * 4;
-            let d_row = py as usize * surf_w * 4;
+    let fp_opt = doc
+        .canvas
+        .has_renderables()
+        .then(|| doc.canvas.render_fingerprint());
+    let zoom_bits = zoom.to_bits();
+    let vc_w = canvas_rc.width as usize;
+    let vc_h = canvas_rc.height as usize;
+    let vc_bytes = vc_w * vc_h * 4;
+    let buf_origin = PhysicalPoint::new(canvas_rc.x, canvas_rc.y);
 
-            for px in dst_x0..dst_x1 {
-                let fx = ((px as f32 + 0.5 - sx) * inv_zoom - 0.5 - src_origin.x as f32)
-                    .clamp(0.0, max_lx as f32);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(max_lx as usize);
-                let wx = ((fx - x0 as f32) * 256.0).round() as u32;
-                let iwx = 256 - wx;
-                let w00 = iwx * iwy;
-                let w10 = wx * iwy;
-                let w01 = iwx * wy;
-                let w11 = wx * wy;
-                let p00 = row0 + x0 * 4;
-                let p10 = row0 + x1 * 4;
-                let p01 = row1 + x0 * 4;
-                let p11 = row1 + x1 * 4;
-                let d = d_row + px as usize * 4;
-                dst_buf[d] = ((src_bgra[p00] as u32 * w00
-                    + src_bgra[p10] as u32 * w10
-                    + src_bgra[p01] as u32 * w01
-                    + src_bgra[p11] as u32 * w11
-                    + 32_768)
-                    >> 16) as u8;
-                dst_buf[d + 1] = ((src_bgra[p00 + 1] as u32 * w00
-                    + src_bgra[p10 + 1] as u32 * w10
-                    + src_bgra[p01 + 1] as u32 * w01
-                    + src_bgra[p11 + 1] as u32 * w11
-                    + 32_768)
-                    >> 16) as u8;
-                dst_buf[d + 2] = ((src_bgra[p00 + 2] as u32 * w00
-                    + src_bgra[p10 + 2] as u32 * w10
-                    + src_bgra[p01 + 2] as u32 * w01
-                    + src_bgra[p11 + 2] as u32 * w11
-                    + 32_768)
-                    >> 16) as u8;
-                dst_buf[d + 3] = 255;
+    let CompositeCache {
+        tile,
+        viewport: vc,
+        luts,
+    } = cache;
+
+    let key_matches = vc.valid
+        && vc.frame_epoch == doc.frame_epoch
+        && vc.canvas_fp == fp_opt
+        && vc.zoom_bits == zoom_bits
+        && vc.canvas_rect == canvas_rc
+        && vc.bgra.len() == vc_bytes;
+
+    if key_matches
+        && (vc.sx - sx).abs() < 1e-4
+        && (vc.sy - sy).abs() < 1e-4
+        && vc.img_vis == dst_rect
+    {
+        copy_cached_viewport_to_surface(surface, &vc.bgra, canvas_rc, dst_rect);
+        return;
+    }
+
+    let dx_f = sx - vc.sx;
+    let dy_f = sy - vc.sy;
+    let dx = dx_f.round() as i32;
+    let dy = dy_f.round() as i32;
+    let can_scroll_shift =
+        key_matches && (dx_f - dx as f32).abs() < 1e-4 && (dy_f - dy as f32).abs() < 1e-4;
+
+    if can_scroll_shift {
+        if let Some(keep) = vc.img_vis.translated(dx, dy).intersect(&dst_rect) {
+            // 原地按平移方向搬移重合区域（向下移逆序、向上移正序），再仅重采样新露出边缘细条。
+            let stride = vc_w * 4;
+            let row_bytes = keep.width as usize * 4;
+            let src_x_off = (keep.x - dx - canvas_rc.x) as usize * 4;
+            let dst_x_off = (keep.x - canvas_rc.x) as usize * 4;
+            let rows = keep.height as usize;
+            if dy > 0 {
+                for r in (0..rows).rev() {
+                    let dst_y = (keep.y - canvas_rc.y) as usize + r;
+                    let src_y = (keep.y - dy - canvas_rc.y) as usize + r;
+                    let s_off = src_y * stride + src_x_off;
+                    let d_off = dst_y * stride + dst_x_off;
+                    vc.bgra.copy_within(s_off..s_off + row_bytes, d_off);
+                }
+            } else {
+                for r in 0..rows {
+                    let dst_y = (keep.y - canvas_rc.y) as usize + r;
+                    let src_y = (keep.y - dy - canvas_rc.y) as usize + r;
+                    let s_off = src_y * stride + src_x_off;
+                    let d_off = dst_y * stride + dst_x_off;
+                    vc.bgra.copy_within(s_off..s_off + row_bytes, d_off);
+                }
             }
-        }
-    } else {
-        // 高倍放大（>= 220%）：保留清晰像素边界，便于像素级对齐
-        for py in dst_y0..dst_y1 {
-            let ly = (((py as f32 + 0.5 - sy) * inv_zoom).floor() as i32 - src_origin.y)
-                .clamp(0, max_ly) as usize;
-            let s_row = ly * src_w * 4;
-            let d_row = py as usize * surf_w * 4;
-            for px in dst_x0..dst_x1 {
-                let lx = (((px as f32 + 0.5 - sx) * inv_zoom).floor() as i32 - src_origin.x)
-                    .clamp(0, max_lx) as usize;
-                let s_off = s_row + lx * 4;
-                let d_off = d_row + px as usize * 4;
-                dst_buf[d_off..d_off + 3].copy_from_slice(&src_bgra[s_off..s_off + 3]);
-                dst_buf[d_off + 3] = 255;
+
+            for strip in rect_difference(dst_rect, keep).into_iter().flatten() {
+                resample_region_into(
+                    &mut vc.bgra,
+                    vc_w,
+                    buf_origin,
+                    strip,
+                    doc,
+                    tile,
+                    luts,
+                    sx,
+                    sy,
+                    zoom,
+                );
             }
+            vc.sx = sx;
+            vc.sy = sy;
+            vc.img_vis = dst_rect;
+            copy_cached_viewport_to_surface(surface, &vc.bgra, canvas_rc, dst_rect);
+            return;
         }
     }
+
+    if vc.bgra.len() != vc_bytes {
+        vc.bgra.resize(vc_bytes, 0);
+    }
+    resample_region_into(
+        &mut vc.bgra,
+        vc_w,
+        buf_origin,
+        dst_rect,
+        doc,
+        tile,
+        luts,
+        sx,
+        sy,
+        zoom,
+    );
+    vc.valid = true;
+    vc.frame_epoch = doc.frame_epoch;
+    vc.canvas_fp = fp_opt;
+    vc.zoom_bits = zoom_bits;
+    vc.canvas_rect = canvas_rc;
+    vc.sx = sx;
+    vc.sy = sy;
+    vc.img_vis = dst_rect;
+    copy_cached_viewport_to_surface(surface, &vc.bgra, canvas_rc, dst_rect);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1583,5 +2195,248 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn viewport_scroll_cache_matches_fresh_resample_after_panning() {
+        let frame = make_gradient_frame(420, 680);
+        let canvas_rc = PhysicalRect::new(14, 42, 220, 180);
+        let steps: &[(f32, f32)] = &[
+            (0.0, 0.0),
+            (11.0, 7.0),
+            (-8.0, 20.0),
+            (-3.0, -3.0),
+            (-17.0, -12.0),
+            (23.0, -12.0),
+            (23.0, -47.0),
+            (180.0, 150.0),
+            (-160.0, -140.0),
+        ];
+
+        for with_annotation in [false, true] {
+            let mut doc = ImageEditorDoc::new(frame.clone());
+            if with_annotation {
+                doc.select_tool(Some(EditorTool::Annotate(ToolKind::Step)));
+                doc.canvas.begin_draw(PhysicalPoint::new(120, 160));
+                doc.select_tool(None);
+            }
+            let mut cached = CompositeCache::default();
+
+            for zoom in [0.35f32, 0.72, 1.0, 1.45, 2.5] {
+                doc.viewport.zoom = zoom;
+                for &(px, py) in steps {
+                    doc.viewport.pan_x = px;
+                    doc.viewport.pan_y = py;
+
+                    let (sx, sy, sw, sh) =
+                        doc.viewport
+                            .image_screen_rect(canvas_rc, doc.width(), doc.height());
+                    let mut got = vec![0xCCu8; 260 * 240 * 4];
+                    {
+                        let mut surf = Surface::new(260, 240, &mut got);
+                        blit_viewport_image(
+                            &mut surf,
+                            &doc,
+                            &mut cached,
+                            canvas_rc,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                        );
+                    }
+
+                    let mut fresh = CompositeCache::default();
+                    let mut expected = vec![0xCCu8; 260 * 240 * 4];
+                    {
+                        let mut surf = Surface::new(260, 240, &mut expected);
+                        blit_viewport_image(&mut surf, &doc, &mut fresh, canvas_rc, sx, sy, sw, sh);
+                    }
+
+                    assert_eq!(
+                        got, expected,
+                        "scroll cache mismatch at zoom={zoom} ann={with_annotation} pan=({px},{py})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_only_repaint_matches_full_repaint_byte_for_byte() {
+        let w = 480i32;
+        let h = 360i32;
+        let frame = make_gradient_frame(640, 1200);
+        let mut doc = ImageEditorDoc::new(frame);
+        let mut layout = EditorLayout::compute(w, h, 1.0, &doc);
+        doc.viewport
+            .fit_to_canvas(doc.width(), doc.height(), layout.canvas_rect, 1.0);
+        doc.viewport.zoom = 0.65;
+        layout = EditorLayout::compute(w, h, 1.0, &doc);
+
+        let mut inc_cache = CompositeCache::default();
+        let mut inc_buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut texts = Vec::new();
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut inc_buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut inc_cache,
+                true,
+                None,
+                RenderScope::Full,
+                &mut texts,
+            );
+        }
+
+        // 模拟连续拖拽平移与条带裁切交互，均仅执行 CanvasOnly 增量重绘
+        for &(dx, dy) in &[(15.0f32, -24.0f32), (-32.0, 18.0), (9.0, 41.0)] {
+            doc.viewport.pan_x += dx;
+            doc.viewport.pan_y += dy;
+            texts.clear();
+            let mut surf = Surface::new(w as usize, h as usize, &mut inc_buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut inc_cache,
+                true,
+                None,
+                RenderScope::CanvasOnly,
+                &mut texts,
+            );
+            assert!(
+                texts.is_empty(),
+                "panning without overlays should emit zero text runs"
+            );
+        }
+
+        // 对比同一终态下的全量重绘结果，确保零残留与零边框叠加变深
+        let mut ref_cache = CompositeCache::default();
+        let mut ref_buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut ref_texts = Vec::new();
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut ref_buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut ref_cache,
+                true,
+                None,
+                RenderScope::Full,
+                &mut ref_texts,
+            );
+        }
+        assert_eq!(inc_buf, ref_buf);
+
+        // 额外验证：开启条带裁切（含悬浮样式条与移动中的「裁剪」胶囊）后增量重绘仍与全量重绘逐字节一致
+        doc.select_tool(Some(EditorTool::StripCut));
+        doc.strip = Some(super::super::state::StripSelection {
+            orientation: StripOrientation::Horizontal,
+            start: 100,
+            end: 260,
+        });
+        layout = EditorLayout::compute(w, h, 1.0, &doc);
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut inc_buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut inc_cache,
+                true,
+                None,
+                RenderScope::Full,
+                &mut texts,
+            );
+        }
+        doc.strip = Some(super::super::state::StripSelection {
+            orientation: StripOrientation::Horizontal,
+            start: 600,
+            end: 1120,
+        });
+        layout.sync_cut_confirm_button(&doc);
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut inc_buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut inc_cache,
+                true,
+                None,
+                RenderScope::CanvasOnly,
+                &mut texts,
+            );
+        }
+        let mut ref_cache2 = CompositeCache::default();
+        let mut ref_buf2 = vec![0u8; (w as usize) * (h as usize) * 4];
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut ref_buf2);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut ref_cache2,
+                true,
+                None,
+                RenderScope::Full,
+                &mut ref_texts,
+            );
+        }
+        assert_eq!(inc_buf, ref_buf2);
+    }
+
+    #[test]
+    fn titlebar_renders_rustpin_orange_app_icon() {
+        let w = 480i32;
+        let h = 360i32;
+        let doc = ImageEditorDoc::new(make_gradient_frame(200, 200));
+        let layout = EditorLayout::compute(w, h, 1.0, &doc);
+        let mut cache = CompositeCache::default();
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut texts = Vec::new();
+        {
+            let mut surf = Surface::new(w as usize, h as usize, &mut buf);
+            rasterize_editor_pixels(
+                &mut surf,
+                &layout,
+                &doc,
+                &mut cache,
+                true,
+                None,
+                RenderScope::Full,
+                &mut texts,
+            );
+        }
+
+        // 检查标题栏左上角图标区（x: 14..36, y: 10..32）出现 RustPin 标志性橙色像素，而非旧版蓝色 P
+        let mut orange_pixels = 0usize;
+        let mut blue_dominant_pixels = 0usize;
+        for py in 10..32 {
+            for px in 14..36 {
+                let off = (py * w as usize + px) * 4;
+                let b = buf[off];
+                let g = buf[off + 1];
+                let r = buf[off + 2];
+                if r > 200 && (60..170).contains(&g) && b < 90 {
+                    orange_pixels += 1;
+                }
+                if b > 180 && r < 100 {
+                    blue_dominant_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            orange_pixels >= 20,
+            "expected RustPin orange brand pixels in titlebar icon, got {orange_pixels}"
+        );
+        assert_eq!(
+            blue_dominant_pixels, 0,
+            "titlebar icon should not contain legacy blue P pixels"
+        );
     }
 }

@@ -146,28 +146,51 @@ impl OcrManager {
     }
 
     /// 执行 OCR 识别并返回实际生效的引擎名称（便于 UI 明确提示当前引擎或是否发生回退）。
+    ///
+    /// 当启用 `fallback_to_windows` 时，不仅在首选引擎未配置/不可用时自动回退，
+    /// 首选引擎在运行期报错（如本地 OCR 子进程异常断开、插件版本不兼容等）时也会平滑回退至 Windows 原生 OCR。
     pub fn recognize_with_provider(
         &self,
         frame: &CapturedFrame,
     ) -> Result<(OcrResult, String), OcrError> {
+        self.recognize_with_fallback(frame, |f| {
+            let fallback = WindowsOcrEngine::new(self.config.windows.clone());
+            if !fallback.is_available() {
+                return None;
+            }
+            Some((fallback.name(), fallback.recognize(f)))
+        })
+    }
+
+    fn recognize_with_fallback<F>(
+        &self,
+        frame: &CapturedFrame,
+        try_windows: F,
+    ) -> Result<(OcrResult, String), OcrError>
+    where
+        F: FnOnce(&CapturedFrame) -> Option<(&'static str, Result<OcrResult, OcrError>)>,
+    {
         if frame.width() == 0 || frame.height() == 0 || frame.bgra.is_empty() {
             return Err(OcrError::InvalidImage("图像尺寸为空".into()));
         }
 
-        if self.engine.is_available() {
-            return self
-                .engine
-                .recognize(frame)
-                .map(|r| (r, self.engine.name().to_string()));
-        }
+        let primary_err = if self.engine.is_available() {
+            match self.engine.recognize(frame) {
+                Ok(r) => return Ok((r, self.engine.name().to_string())),
+                Err(err) => Some(err),
+            }
+        } else {
+            None
+        };
 
         if self.config.fallback_to_windows && self.engine.kind() != OcrProviderKind::WindowsNative {
-            let fallback = WindowsOcrEngine::new(self.config.windows.clone());
-            if fallback.is_available() {
-                return fallback
-                    .recognize(frame)
-                    .map(|r| (r, format!("{}（已回退）", fallback.name())));
+            if let Some((fb_name, Ok(r))) = try_windows(frame) {
+                return Ok((r, format!("{fb_name}（已回退）")));
             }
+        }
+
+        if let Some(err) = primary_err {
+            return Err(err);
         }
 
         Err(OcrError::NotConfigured(format!(
@@ -213,5 +236,69 @@ mod tests {
             mgr.recognize(&empty),
             Err(OcrError::InvalidImage(_))
         ));
+    }
+
+    struct FailingEngine;
+
+    impl OcrEngine for FailingEngine {
+        fn kind(&self) -> OcrProviderKind {
+            OcrProviderKind::LocalOcr
+        }
+
+        fn name(&self) -> &'static str {
+            "本地 OCR"
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn recognize(&self, _frame: &CapturedFrame) -> Result<OcrResult, OcrError> {
+            Err(OcrError::Failed("本地 OCR 子进程连接已断开".into()))
+        }
+    }
+
+    #[test]
+    fn runtime_failure_falls_back_to_windows_ocr_when_enabled() {
+        let frame = CapturedFrame {
+            bounds: PhysicalRect::new(0, 0, 4, 4),
+            bgra: vec![255; 4 * 4 * 4],
+        };
+        let mgr_with_fb = OcrManager {
+            config: OcrConfig {
+                fallback_to_windows: true,
+                ..OcrConfig::default()
+            },
+            engine: Box::new(FailingEngine),
+        };
+        let (res, provider) = mgr_with_fb
+            .recognize_with_fallback(&frame, |_| {
+                Some((
+                    "Windows 原生 OCR",
+                    Ok(OcrResult {
+                        lines: vec![OcrLine {
+                            text: "ok".into(),
+                            bounds: PhysicalRect::new(0, 0, 4, 4),
+                            words: Vec::new(),
+                        }],
+                    }),
+                ))
+            })
+            .expect("启用回退时主引擎运行期报错应自动回退");
+        assert_eq!(provider, "Windows 原生 OCR（已回退）");
+        assert_eq!(res.full_text(), "ok");
+
+        // 若关闭回退，应原样返回主引擎的运行期错误
+        let mgr_no_fb = OcrManager {
+            config: OcrConfig {
+                fallback_to_windows: false,
+                ..OcrConfig::default()
+            },
+            engine: Box::new(FailingEngine),
+        };
+        let err = mgr_no_fb
+            .recognize_with_fallback(&frame, |_| panic!("禁用回退时不应调用 Windows OCR"))
+            .expect_err("禁用回退时应返回主引擎错误");
+        assert!(err.to_string().contains("本地 OCR 子进程连接已断开"));
     }
 }
