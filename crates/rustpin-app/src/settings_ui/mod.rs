@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
-    VK_SHIFT,
+    VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
@@ -40,9 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS,
     ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN,
     SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSW,
-    WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_USER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 use crate::canvas::COLOR_PALETTE;
@@ -1760,57 +1761,23 @@ unsafe extern "system" fn settings_wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            let mut handled = false;
-            SETTINGS_WIN.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if let Some(target) = st.recording_hotkey {
-                        handled = true;
-                        if vk == VK_ESCAPE.0 {
-                            st.recording_hotkey = None;
-                            st.saved_notice = None;
-                        } else if let Some(formatted) = format_hotkey(ctrl, alt, shift, vk) {
-                            if is_hotkey_taken(&st.config, &formatted, target) {
-                                set_notice(
-                                    st,
-                                    NoticeKind::Warning,
-                                    format!("{formatted} 已被其他全局快捷键使用，请换一个组合"),
-                                    true,
-                                );
-                            } else {
-                                match target {
-                                    HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
-                                    HotkeyTarget::CaptureExtra(idx) => {
-                                        if let Some(slot) =
-                                            st.config.hotkey_capture_extra.get_mut(idx)
-                                        {
-                                            *slot = formatted;
-                                        }
-                                    }
-                                    HotkeyTarget::NewCaptureExtra => {
-                                        if st.config.hotkey_capture_extra.len()
-                                            < MAX_EXTRA_CAPTURE_HOTKEYS
-                                        {
-                                            st.config.hotkey_capture_extra.push(formatted);
-                                        }
-                                    }
-                                    HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
-                                    HotkeyTarget::TogglePins => {
-                                        st.config.hotkey_toggle_pins = formatted
-                                    }
-                                }
-                                st.recording_hotkey = None;
-                                persist_config(st, "全局快捷键已生效", false);
-                            }
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    } else if vk == VK_ESCAPE.0 {
-                        handled = true;
-                        st.open_dropdown = None;
-                        clear_reset_confirm(st);
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                }
-            });
+            let handled = handle_settings_key(hwnd, vk, ctrl, alt, shift);
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        // Windows 下 PrintScreen (VK_SNAPSHOT) 仅触发 WM_KEYUP / WM_SYSKEYUP，不会触发 WM_KEYDOWN。
+        WM_KEYUP | WM_SYSKEYUP if wparam.0 as u16 == VK_SNAPSHOT.0 => {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let handled = SETTINGS_WIN.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|st| st.recording_hotkey.is_some())
+            }) && handle_settings_key(hwnd, VK_SNAPSHOT.0, ctrl, alt, shift);
             if handled {
                 LRESULT(0)
             } else {
@@ -1831,6 +1798,60 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let mut handled = false;
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            if let Some(target) = st.recording_hotkey {
+                handled = true;
+                if vk == VK_ESCAPE.0 {
+                    st.recording_hotkey = None;
+                    st.saved_notice = None;
+                } else if let Some(formatted) = format_hotkey(ctrl, alt, shift, vk) {
+                    if is_hotkey_taken(&st.config, &formatted, target) {
+                        set_notice(
+                            st,
+                            NoticeKind::Warning,
+                            format!("{formatted} 已被其他全局快捷键使用，请换一个组合"),
+                            true,
+                        );
+                    } else {
+                        match target {
+                            HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
+                            HotkeyTarget::CaptureExtra(idx) => {
+                                if let Some(slot) = st.config.hotkey_capture_extra.get_mut(idx) {
+                                    *slot = formatted;
+                                }
+                            }
+                            HotkeyTarget::NewCaptureExtra => {
+                                if st.config.hotkey_capture_extra.len() < MAX_EXTRA_CAPTURE_HOTKEYS
+                                {
+                                    st.config.hotkey_capture_extra.push(formatted);
+                                }
+                            }
+                            HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
+                            HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
+                        }
+                        st.recording_hotkey = None;
+                        persist_config(st, "全局快捷键已生效", false);
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if vk == VK_ESCAPE.0 {
+                handled = true;
+                st.open_dropdown = None;
+                clear_reset_confirm(st);
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+    });
+    handled
 }
 
 unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
