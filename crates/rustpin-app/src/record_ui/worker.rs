@@ -18,7 +18,7 @@ use rustpin_capture::RecordingCapturer;
 use rustpin_core::{CapturedFrame, PhysicalRect};
 use rustpin_platform::local_datetime_stamp;
 use rustpin_recorder::{AudioSource, GifRecorder, Mp4Recorder, RecordConfig, RecordFormat};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 
@@ -514,7 +514,7 @@ fn run_worker_loop(
     }
 
     drop(job_tx);
-    warn!(
+    info!(
         sent = sent_frames,
         dropped = dropped_frames.load(Ordering::Relaxed),
         stale = stale_frames,

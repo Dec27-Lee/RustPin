@@ -26,14 +26,14 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, ShowWindow,
-    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::floating_ui::{
@@ -45,7 +45,6 @@ use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{ACCENT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, WHITE};
 
 const CARD_CLASS: windows::core::PCWSTR = w!("RustPin.RecordResultWindow");
-const HOTKEY_ESC: i32 = 0x5250;
 static REGISTER_CARD: Once = Once::new();
 
 /// 窗口初始逻辑尺寸与底部操作条高度（按 DPI 缩放）。
@@ -253,9 +252,9 @@ pub fn show(result: RecordResult) {
     ACTIVE_CARD.with(|slot| *slot.borrow_mut() = Some(state));
 
     unsafe {
-        let _ = RegisterHotKey(hwnd, HOTKEY_ESC, Default::default(), VK_ESCAPE.0 as u32);
         apply_window_app_icon(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -263,10 +262,12 @@ pub fn show(result: RecordResult) {
 fn close_card() {
     let old = ACTIVE_CARD.with(|slot| slot.borrow_mut().take());
     if let Some(st) = old {
+        let hwnd = st.hwnd;
+        drop(st);
         unsafe {
-            let _ = UnregisterHotKey(st.hwnd, HOTKEY_ESC);
-            let _ = DestroyWindow(st.hwnd);
+            let _ = DestroyWindow(hwnd);
         }
+        crate::memory::reclaim_after_transient_close();
     }
 }
 
@@ -703,7 +704,8 @@ unsafe extern "system" fn card_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_HOTKEY if wparam.0 as i32 == HOTKEY_ESC => {
+        // 仅在结果窗口聚焦时响应 Esc 关闭，避免全局热键拦截其他应用的 Esc。
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             close_card();
             LRESULT(0)
         }
