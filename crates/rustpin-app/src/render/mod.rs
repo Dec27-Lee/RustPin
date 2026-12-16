@@ -123,6 +123,7 @@ enum LayerKey {
         rect: PhysicalRect,
         with_handles: bool,
         badge_highlighted: bool,
+        show_pill: bool,
     },
     ShapeHandles {
         kind: ShapeKind,
@@ -233,7 +234,8 @@ enum LayerKey {
         x_text: String,
         y_text: String,
         focus: SizeField,
-        select_all_pending: bool,
+        sel_anchor: usize,
+        caret: usize,
         hovered: Option<SizeEditorHit>,
     },
 }
@@ -283,8 +285,8 @@ pub fn render_monitor(
     let mut texts = Vec::with_capacity(5);
 
     if let Some((rect, with_handles)) = session.region_frame() {
-        let badge_highlighted =
-            with_handles && (session.hovered_size_badge || session.size_editor.is_some());
+        let show_pill = session.size_editor.is_none();
+        let badge_highlighted = with_handles && session.hovered_size_badge && show_pill;
         draw_region_frame(
             &mut surface,
             rect,
@@ -292,6 +294,7 @@ pub fn render_monitor(
             scale,
             with_handles,
             badge_highlighted,
+            show_pill,
             &session.region_label(rect),
             &mut texts,
         );
@@ -388,18 +391,20 @@ pub fn render_monitor_incremental(
     // 1: 选区/吸附边框、8 点手柄与尺寸胶囊层
     let region_target = session.region_frame();
     if let Some((rect, with_handles)) = region_target {
-        let badge_highlighted =
-            with_handles && (session.hovered_size_badge || session.size_editor.is_some());
+        let show_pill = session.size_editor.is_none();
+        let badge_highlighted = with_handles && session.hovered_size_badge && show_pill;
         curr_keys[LAYER_REGION] = LayerKey::Region {
             rect,
             with_handles,
             badge_highlighted,
+            show_pill,
         };
         collect_region_frame_bounds(
             rect,
             mb,
             scale,
             with_handles,
+            show_pill,
             &session.region_label(rect),
             mon_local,
             &mut curr_rects[LAYER_REGION],
@@ -696,7 +701,7 @@ pub fn render_monitor_incremental(
         }
     }
 
-    // 10: 选区尺寸与坐标编辑弹层
+    // 10: 选区尺寸与坐标内联编辑条
     if let Some(editor) = &session.size_editor {
         let panel_rect = editor.layout().panel_rect;
         if panel_rect.intersect(&mb).is_some() {
@@ -707,7 +712,8 @@ pub fn render_monitor_incremental(
                 x_text: editor.x_text.clone(),
                 y_text: editor.y_text.clone(),
                 focus: editor.focus,
-                select_all_pending: editor.select_all_pending,
+                sel_anchor: editor.sel_anchor,
+                caret: editor.caret,
                 hovered: editor.hovered,
             };
             collect_size_editor_bounds(editor, mb, mon_local, &mut curr_rects[LAYER_SIZE_EDITOR]);
@@ -829,8 +835,8 @@ pub fn render_monitor_incremental(
 
     if redraw[LAYER_REGION] {
         if let Some((rect, with_handles)) = region_target {
-            let badge_highlighted =
-                with_handles && (session.hovered_size_badge || session.size_editor.is_some());
+            let show_pill = session.size_editor.is_none();
+            let badge_highlighted = with_handles && session.hovered_size_badge && show_pill;
             draw_region_frame(
                 &mut surface,
                 rect,
@@ -838,6 +844,7 @@ pub fn render_monitor_incremental(
                 scale,
                 with_handles,
                 badge_highlighted,
+                show_pill,
                 &session.region_label(rect),
                 &mut texts,
             );

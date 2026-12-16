@@ -23,9 +23,9 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT,
-    VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_TAB, VK_UP,
+    HOT_KEY_MODIFIERS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
@@ -44,7 +44,8 @@ use crate::config::AnnotationPrefs;
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
     ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction,
-    ResizeHandle, ShapeHit, StyleAction, StylePopover, StyleWidget, ToolbarMenu,
+    ResizeHandle, ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget,
+    ToolbarMenu,
 };
 use crate::size_editor::SizeEditorHit;
 use crate::text::FontSet;
@@ -726,11 +727,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             } else if let Some(ed) = &shared.session.size_editor {
                 match ed.hit_test(gp) {
                     Some(SizeEditorHit::Field(_)) => IDC_IBEAM,
-                    Some(
-                        SizeEditorHit::CloseBtn
-                        | SizeEditorHit::ConfirmBtn
-                        | SizeEditorHit::CancelBtn,
-                    ) => IDC_HAND,
+                    Some(SizeEditorHit::ConfirmBtn) => IDC_HAND,
                     _ => IDC_ARROW,
                 }
             } else if shared.session.hit_toolbar(gp).is_some()
@@ -794,11 +791,18 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if shared.session.size_editor.is_some() {
-                let changed = shared.session.size_editor_left_down(pt);
-                let _ = SetFocus(hwnd);
-                if changed {
-                    shared.schedule_qr_scan();
+                match shared.session.size_editor_left_down(pt) {
+                    SizeEditorClickResult::DragText => {
+                        SetCapture(hwnd);
+                    }
+                    SizeEditorClickResult::Confirmed { changed } => {
+                        if changed {
+                            shared.schedule_qr_scan();
+                        }
+                    }
+                    SizeEditorClickResult::Handled => {}
                 }
+                let _ = SetFocus(hwnd);
                 shared.invalidate_all();
                 return LRESULT(0);
             }
@@ -888,6 +892,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             let pt = lparam_to_global(ctx, lparam);
             let _ = ReleaseCapture();
             let mut shared = ctx.shared.borrow_mut();
+            if shared.session.size_editor.is_some() {
+                shared.session.size_editor_left_up();
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
             let prev_drag = shared.session.drag;
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
             shared.session.on_left_up(pt);
@@ -909,7 +918,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if shared.session.size_editor.is_some() {
-                if shared.session.size_editor_left_down(pt) {
+                if let SizeEditorClickResult::Confirmed { changed: true } =
+                    shared.session.size_editor_double_click(pt)
+                {
                     shared.schedule_qr_scan();
                 }
                 shared.invalidate_all();
@@ -1113,7 +1124,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         return;
     }
 
-    // 选区尺寸与坐标编辑弹层打开时优先拦截键盘输入（支持 Tab 切换、上下键步进、Enter 确认、Esc 取消）。
+    // 选区尺寸与坐标内联编辑条打开时优先拦截键盘输入（支持全选、左右/Home/End 光标与选区、Ctrl+C/V、Tab 切换、上下步进、Enter 确认、Esc 回滚）。
     if shared.session.size_editor.is_some() {
         match vk {
             x if x == VK_ESCAPE.0 => {
@@ -1127,18 +1138,69 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                 shared.invalidate_all();
             }
             x if x == VK_TAB.0 => {
+                shared.session.sync_size_editor_preview();
                 if let Some(ed) = shared.session.size_editor.as_mut() {
                     ed.cycle_focus(shift_down);
                 }
                 shared.invalidate_all();
             }
             x if x == VK_BACK.0 => {
-                let changed = shared
+                if shared
                     .session
                     .size_editor
                     .as_mut()
-                    .is_some_and(|e| e.backspace());
-                if changed {
+                    .is_some_and(|e| e.backspace())
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_DELETE.0 => {
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.delete())
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_LEFT.0 => {
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.move_caret_left(shift_down))
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_RIGHT.0 => {
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.move_caret_right(shift_down))
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_HOME.0 => {
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.move_caret_home(shift_down))
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_END.0 => {
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.move_caret_end(shift_down))
+                {
                     shared.invalidate_all();
                 }
             }
@@ -1148,6 +1210,27 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                 }
                 shared.invalidate_all();
             }
+            x if x == b'C' as u16 && ctrl_down => {
+                if let Some(ed) = &shared.session.size_editor {
+                    let text = ed.copy_text();
+                    if !text.is_empty() {
+                        let _ = write_text_to_clipboard(&text);
+                    }
+                }
+            }
+            x if x == b'V' as u16 && ctrl_down => {
+                if let Ok(Some(ClipboardContent::Text(text))) = read_clipboard_content() {
+                    if shared
+                        .session
+                        .size_editor
+                        .as_mut()
+                        .is_some_and(|e| e.paste_text(&text))
+                    {
+                        shared.session.sync_size_editor_preview();
+                        shared.invalidate_all();
+                    }
+                }
+            }
             x if x == VK_UP.0 => {
                 let step = if shift_down { 10 } else { 1 };
                 if shared
@@ -1156,6 +1239,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                     .as_mut()
                     .is_some_and(|e| e.step_focused(step))
                 {
+                    shared.session.sync_size_editor_preview();
                     shared.invalidate_all();
                 }
             }
@@ -1167,6 +1251,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                     .as_mut()
                     .is_some_and(|e| e.step_focused(step))
                 {
+                    shared.session.sync_size_editor_preview();
                     shared.invalidate_all();
                 }
             }
