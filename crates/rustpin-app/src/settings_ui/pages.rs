@@ -993,21 +993,15 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         target: HotkeyTarget::QuickCopy,
         label: "一键截图到剪贴板".into(),
         display: if cfg.hotkey_quick_copy.is_empty() {
-            format!(
-                "默认 ({})",
-                view.active_hotkeys
-                    .quick_copy
-                    .as_deref()
-                    .unwrap_or("未绑定")
-            )
+            "未设置（点击录制）".into()
         } else {
             view.active_hotkeys
                 .quick_copy
                 .clone()
-                .unwrap_or_else(|| cfg.hotkey_quick_copy.clone())
+                .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_quick_copy))
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::QuickCopy),
-        action_label: "默认",
+        action_label: "清除",
         action_enabled: !cfg.hotkey_quick_copy.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {

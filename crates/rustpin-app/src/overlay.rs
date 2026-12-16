@@ -510,6 +510,20 @@ impl ActiveOverlay {
         })
     }
 
+    /// 确认复制当前选区（或当前悬停吸附区域 / 全屏）到剪贴板并结束蒙层。
+    pub fn confirm_copy(&self) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        let mut shared = inner.shared.borrow_mut();
+        if let Some(outcome) = shared.session.confirm_copy() {
+            shared.finish(outcome);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn take_result(mut self) -> (CapturedFrame, Option<CaptureOutcome>, AnnotationPrefs) {
         let mut inner = self.inner.take().expect("active overlay already consumed");
         inner.destroy_windows();

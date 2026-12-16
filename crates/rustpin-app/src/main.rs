@@ -195,11 +195,14 @@ impl AppController {
         self.capture_extra_hotkeys = extra_regs;
         any_conflict |= extra_conflict;
 
-        match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy) {
-            Ok(reg) => self.quick_copy_hotkey = Some(reg),
-            Err(err) => {
-                warn!("failed to bind quick-copy hotkey: {err}");
-                any_conflict = true;
+        if !self.config.hotkey_quick_copy.trim().is_empty() {
+            match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy)
+            {
+                Ok(reg) => self.quick_copy_hotkey = Some(reg),
+                Err(err) => {
+                    warn!("failed to bind quick-copy hotkey: {err}");
+                    any_conflict = true;
+                }
             }
         }
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
@@ -289,9 +292,11 @@ impl AppController {
         }
     }
 
-    /// 一键截取当前鼠标所在显示器画面并直接写入剪贴板（不弹出选区蒙层）。
+    /// 一键截图到剪贴板：若当前正处于截图蒙层中，直接将当前选区/悬停区域复制到剪贴板；
+    /// 否则直接截取当前鼠标所在显示器画面并写入剪贴板。
     fn quick_copy_screen_to_clipboard(&mut self) {
-        if self.overlay.is_some() {
+        if let Some(overlay) = &self.overlay {
+            let _ = overlay.confirm_copy();
             return;
         }
         let monitors = match enumerate_monitors() {
@@ -655,8 +660,11 @@ fn run_app() -> Result<(), PlatformError> {
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
     let (capture_extra_hotkeys, _) =
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
-    let quick_copy_hotkey =
-        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok();
+    let quick_copy_hotkey = if config.hotkey_quick_copy.trim().is_empty() {
+        None
+    } else {
+        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok()
+    };
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();

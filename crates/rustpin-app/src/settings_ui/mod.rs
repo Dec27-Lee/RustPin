@@ -18,8 +18,8 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
-    PlatformError, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY, DEFAULT_QUICK_COPY_HOTKEY,
-    DEFAULT_TOGGLE_PINS_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+    PlatformError, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY, DEFAULT_TOGGLE_PINS_HOTKEY,
+    MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -1601,7 +1601,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyTarget::QuickCopy => {
                                     if !st.config.hotkey_quick_copy.is_empty() {
                                         st.config.hotkey_quick_copy.clear();
-                                        persist_config(st, "已恢复默认快捷键", false);
+                                        persist_config(st, "已清除一键截图快捷键", false);
                                     }
                                 }
                                 HotkeyTarget::Pin => {
@@ -2263,8 +2263,8 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
         }
     }
     if exclude != HotkeyTarget::QuickCopy
-        && canonical_hotkey_label(&cfg.hotkey_quick_copy, DEFAULT_QUICK_COPY_HOTKEY)
-            .eq_ignore_ascii_case(candidate)
+        && !cfg.hotkey_quick_copy.trim().is_empty()
+        && canonical_hotkey_label(&cfg.hotkey_quick_copy, "").eq_ignore_ascii_case(candidate)
     {
         return true;
     }
