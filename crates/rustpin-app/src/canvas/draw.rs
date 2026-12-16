@@ -83,21 +83,37 @@ pub(super) fn draw_annotation(
         Annotation::Arrow {
             start,
             end,
+            control,
             color,
             thickness,
             style,
         } => {
             draw_arrow(
-                *start, *end, *color, *thickness, *style, bgra, width, height, origin, clip,
+                *start, *end, *control, *color, *thickness, *style, bgra, width, height, origin,
+                clip,
             );
         }
         Annotation::Polyline {
             points,
+            controls,
             color,
             thickness,
             line_style,
+        } => {
+            draw_polyline_with_curves(
+                points,
+                controls,
+                *color,
+                *thickness,
+                *line_style,
+                bgra,
+                width,
+                height,
+                origin,
+                clip,
+            );
         }
-        | Annotation::Pen {
+        Annotation::Pen {
             points,
             color,
             thickness,
@@ -506,10 +522,161 @@ fn rounded_rect_outline_points(rect: PhysicalRect, r: f32) -> Vec<PhysicalPoint>
     pts
 }
 
+/// 计算二次贝塞尔曲线在 t=0.5 处的曲线中点（控制点为 None 时即直线中点）。
+pub fn quad_bezier_midpoint(
+    a: PhysicalPoint,
+    control: Option<PhysicalPoint>,
+    b: PhysicalPoint,
+) -> PhysicalPoint {
+    match control {
+        Some(c) => PhysicalPoint::new(
+            (0.25 * a.x as f32 + 0.5 * c.x as f32 + 0.25 * b.x as f32).round() as i32,
+            (0.25 * a.y as f32 + 0.5 * c.y as f32 + 0.25 * b.y as f32).round() as i32,
+        ),
+        None => PhysicalPoint::new((a.x + b.x) / 2, (a.y + b.y) / 2),
+    }
+}
+
+/// 根据用户拖拽后的曲线中点反推二次贝塞尔控制点，使曲线精确穿过拖拽点；
+/// 若拖拽点贴近弦中点（6px 内）则自动吸附恢复为笔直直线（返回 None）。
+pub fn quad_control_from_midpoint(
+    a: PhysicalPoint,
+    mid: PhysicalPoint,
+    b: PhysicalPoint,
+) -> Option<PhysicalPoint> {
+    let chord_mx = (a.x + b.x) as f32 * 0.5;
+    let chord_my = (a.y + b.y) as f32 * 0.5;
+    if (mid.x as f32 - chord_mx).hypot(mid.y as f32 - chord_my) <= 6.0 {
+        return None;
+    }
+    Some(PhysicalPoint::new(
+        (2.0 * mid.x as f32 - chord_mx).round() as i32,
+        (2.0 * mid.y as f32 - chord_my).round() as i32,
+    ))
+}
+
+fn sample_quad_bezier(
+    p0: PhysicalPoint,
+    c: PhysicalPoint,
+    p1: PhysicalPoint,
+) -> Vec<PhysicalPoint> {
+    let l1 = ((c.x - p0.x) as f32).hypot((c.y - p0.y) as f32);
+    let l2 = ((p1.x - c.x) as f32).hypot((p1.y - c.y) as f32);
+    let steps = ((l1 + l2) / 6.0).ceil().clamp(16.0, 96.0) as usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let inv = 1.0 - t;
+        let x = inv * inv * p0.x as f32 + 2.0 * inv * t * c.x as f32 + t * t * p1.x as f32;
+        let y = inv * inv * p0.y as f32 + 2.0 * inv * t * c.y as f32 + t * t * p1.y as f32;
+        pts.push(PhysicalPoint::new(x.round() as i32, y.round() as i32));
+    }
+    pts
+}
+
+pub fn dist_to_quad_bezier(
+    pt: PhysicalPoint,
+    a: PhysicalPoint,
+    control: Option<PhysicalPoint>,
+    b: PhysicalPoint,
+) -> f32 {
+    let Some(c) = control else {
+        return dist_to_segment(pt, a, b);
+    };
+    let pts = sample_quad_bezier(a, c, b);
+    pts.windows(2)
+        .map(|w| dist_to_segment(pt, w[0], w[1]))
+        .fold(f32::INFINITY, f32::min)
+}
+
+pub(super) fn quad_bezier_bounds(
+    a: PhysicalPoint,
+    control: Option<PhysicalPoint>,
+    b: PhysicalPoint,
+) -> PhysicalRect {
+    let Some(c) = control else {
+        return PhysicalRect::from_points(a, b);
+    };
+    let min_x = a.x.min(b.x).min(c.x);
+    let min_y = a.y.min(b.y).min(c.y);
+    let max_x = a.x.max(b.x).max(c.x);
+    let max_y = a.y.max(b.y).max(c.y);
+    PhysicalRect::from_points(
+        PhysicalPoint::new(min_x, min_y),
+        PhysicalPoint::new(max_x, max_y),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_polyline_with_curves(
+    points: &[PhysicalPoint],
+    controls: &[Option<PhysicalPoint>],
+    color: Rgba,
+    thickness: f32,
+    line_style: LineStyle,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin: PhysicalPoint,
+    clip: Option<PhysicalRect>,
+) {
+    let mut phase = 0.0f32;
+    for (idx, seg) in points.windows(2).enumerate() {
+        if let Some(ctrl) = controls.get(idx).copied().flatten() {
+            let sampled = sample_quad_bezier(seg[0], ctrl, seg[1]);
+            for w in sampled.windows(2) {
+                phase = draw_styled_segment(
+                    w[0], w[1], color, thickness, line_style, phase, bgra, width, height, origin,
+                    clip,
+                );
+            }
+        } else {
+            phase = draw_styled_segment(
+                seg[0], seg[1], color, thickness, line_style, phase, bgra, width, height, origin,
+                clip,
+            );
+        }
+    }
+}
+
+fn trim_polyline_end(pts: &[PhysicalPoint], trim: f32) -> Vec<PhysicalPoint> {
+    if pts.len() < 2 || trim <= 0.5 {
+        return pts.to_vec();
+    }
+    let mut out = pts.to_vec();
+    let mut rem = trim;
+    while out.len() >= 2 && rem > 0.0 {
+        let last = *out.last().unwrap();
+        let prev = out[out.len() - 2];
+        let seg = ((last.x - prev.x) as f32).hypot((last.y - prev.y) as f32);
+        if seg <= rem && out.len() > 2 {
+            out.pop();
+            rem -= seg;
+        } else if seg > 0.5 {
+            let keep = ((seg - rem) / seg).clamp(0.0, 1.0);
+            let nx = (prev.x as f32 + (last.x - prev.x) as f32 * keep).round() as i32;
+            let ny = (prev.y as f32 + (last.y - prev.y) as f32 * keep).round() as i32;
+            *out.last_mut().unwrap() = PhysicalPoint::new(nx, ny);
+            break;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn trim_polyline_start(pts: &[PhysicalPoint], trim: f32) -> Vec<PhysicalPoint> {
+    let mut rev: Vec<PhysicalPoint> = pts.iter().copied().rev().collect();
+    rev = trim_polyline_end(&rev, trim);
+    rev.reverse();
+    rev
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_arrow(
     start: PhysicalPoint,
     end: PhysicalPoint,
+    control: Option<PhysicalPoint>,
     color: Rgba,
     thickness: f32,
     style: ArrowStyle,
@@ -522,13 +689,176 @@ fn draw_arrow(
     let dx = (end.x - start.x) as f32;
     let dy = (end.y - start.y) as f32;
     let len = dx.hypot(dy);
-    if len < 4.0 {
+    if len < 4.0 && control.is_none() {
         return;
     }
-    let ux = dx / len;
-    let uy = dy / len;
+    let base_ux = if len > 0.5 { dx / len } else { 1.0 };
+    let base_uy = if len > 0.5 { dy / len } else { 0.0 };
+
+    // 起点与终点的切向单位向量（直线时与弦方向一致，曲线时沿二次贝塞尔端点切线方向）。
+    let (ux0, uy0, ux1, uy1) = if let Some(c) = control {
+        let sdx = (c.x - start.x) as f32;
+        let sdy = (c.y - start.y) as f32;
+        let slen = sdx.hypot(sdy);
+        let (u0x, u0y) = if slen > 1.0 {
+            (sdx / slen, sdy / slen)
+        } else {
+            (base_ux, base_uy)
+        };
+        let edx = (end.x - c.x) as f32;
+        let edy = (end.y - c.y) as f32;
+        let elen = edx.hypot(edy);
+        let (u1x, u1y) = if elen > 1.0 {
+            (edx / elen, edy / elen)
+        } else {
+            (base_ux, base_uy)
+        };
+        (u0x, u0y, u1x, u1y)
+    } else {
+        (base_ux, base_uy, base_ux, base_uy)
+    };
+
     let head = (thickness * 3.6).clamp(14.0, 56.0);
     let wing = head * 0.56;
+
+    if let Some(c) = control {
+        let curve_pts = sample_quad_bezier(start, c, end);
+        match style {
+            ArrowStyle::Tapered => {
+                let shaft = trim_polyline_end(&curve_pts, head * 0.72);
+                let w0 = (thickness * 0.25).max(1.2);
+                let w1 = thickness * 1.15;
+                let total_segs = shaft.len().saturating_sub(1).max(1) as f32;
+                for (i, w) in shaft.windows(2).enumerate() {
+                    let t0 = i as f32 / total_segs;
+                    let t1 = (i + 1) as f32 / total_segs;
+                    draw_tapered_shaft(
+                        w[0],
+                        w[1],
+                        w0 + (w1 - w0) * t0,
+                        w0 + (w1 - w0) * t1,
+                        color,
+                        bgra,
+                        width,
+                        height,
+                        origin,
+                        clip,
+                    );
+                }
+                draw_filled_arrowhead(
+                    end, ux1, uy1, head, wing, color, bgra, width, height, origin, clip,
+                );
+            }
+            ArrowStyle::OpenSingle => {
+                for w in curve_pts.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_open_arrowhead(
+                    end, ux1, uy1, head, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+            }
+            ArrowStyle::OpenDouble => {
+                for w in curve_pts.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_open_arrowhead(
+                    end, ux1, uy1, head, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+                draw_open_arrowhead(
+                    start, -ux0, -uy0, head, wing, color, thickness, bgra, width, height, origin,
+                    clip,
+                );
+            }
+            ArrowStyle::FilledSingle => {
+                let shaft = trim_polyline_end(&curve_pts, head * 0.7);
+                for w in shaft.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_filled_arrowhead(
+                    end, ux1, uy1, head, wing, color, bgra, width, height, origin, clip,
+                );
+            }
+            ArrowStyle::FilledDouble => {
+                let shaft =
+                    trim_polyline_start(&trim_polyline_end(&curve_pts, head * 0.7), head * 0.7);
+                for w in shaft.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_filled_arrowhead(
+                    end, ux1, uy1, head, wing, color, bgra, width, height, origin, clip,
+                );
+                draw_filled_arrowhead(
+                    start, -ux0, -uy0, head, wing, color, bgra, width, height, origin, clip,
+                );
+            }
+            ArrowStyle::Dimension => {
+                for w in curve_pts.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_end_bar(
+                    start, ux0, uy0, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+                draw_end_bar(
+                    end, ux1, uy1, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+            }
+            ArrowStyle::DimensionArrow => {
+                for w in curve_pts.windows(2) {
+                    draw_segment(
+                        w[0], w[1], color, thickness, bgra, width, height, origin, clip,
+                    );
+                }
+                draw_open_arrowhead(
+                    end,
+                    ux1,
+                    uy1,
+                    head * 0.85,
+                    wing * 0.85,
+                    color,
+                    thickness,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+                draw_open_arrowhead(
+                    start,
+                    -ux0,
+                    -uy0,
+                    head * 0.85,
+                    wing * 0.85,
+                    color,
+                    thickness,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+                draw_end_bar(
+                    start, ux0, uy0, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+                draw_end_bar(
+                    end, ux1, uy1, wing, color, thickness, bgra, width, height, origin, clip,
+                );
+            }
+        }
+        return;
+    }
+
+    let ux = base_ux;
+    let uy = base_uy;
 
     match style {
         ArrowStyle::Tapered => {

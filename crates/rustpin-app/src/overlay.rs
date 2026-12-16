@@ -43,8 +43,8 @@ use crate::config::AnnotationPrefs;
 
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
-    CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction, ResizeHandle,
-    ShapeHit, StyleAction, StylePopover, StyleWidget, ToolbarMenu,
+    ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction,
+    ResizeHandle, ShapeHit, StyleAction, StylePopover, StyleWidget, ToolbarMenu,
 };
 use crate::text::FontSet;
 
@@ -725,9 +725,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                     ShapeHit::Handle(h) => cursor_for_hit(HitTarget::Handle(h)),
                     ShapeHit::Inside => IDC_SIZEALL,
                 }
+            } else if let Some(hit) = shared.session.hit_active_arrow(gp) {
+                match hit {
+                    ArrowHit::Start | ArrowHit::End | ArrowHit::CurveControl => IDC_HAND,
+                    ArrowHit::Shaft => IDC_SIZEALL,
+                }
             } else if let Some(hit) = shared.session.hit_active_polyline(gp) {
                 match hit {
-                    PolylineHit::Vertex(_) => IDC_HAND,
+                    PolylineHit::Vertex(_) | PolylineHit::CurveControl(_) => IDC_HAND,
                     PolylineHit::Segment => IDC_SIZEALL,
                 }
             } else if shared.session.canvas.active_tool == Some(ToolKind::Text)

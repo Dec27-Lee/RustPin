@@ -14,8 +14,8 @@ use crate::icons::{
     draw_thickness_icon, draw_toolbar_icon, fill_triangle_aa,
 };
 use crate::session::{
-    CaptureSession, DragMode, PopupLayout, ResizeHandle, ShapeHit, SliderTarget, StylePopover,
-    StyleWidget, ToolbarAction, ToolbarMenu,
+    ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, ResizeHandle, ShapeHit,
+    SliderTarget, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
 };
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
@@ -183,8 +183,48 @@ pub(super) fn collect_mosaic_rect_bounds(
     }
 }
 
+pub(super) fn collect_arrow_handle_bounds(
+    start: PhysicalPoint,
+    end: PhysicalPoint,
+    control: Option<PhysicalPoint>,
+    mb: PhysicalRect,
+    scale: f32,
+    mon_local: PhysicalRect,
+    out: &mut Vec<PhysicalRect>,
+) {
+    let end_pad = (5.0 * scale + 3.0).ceil() as i32;
+    let end_side = (end_pad * 2 + 1) as u32;
+    for pt in [start, end] {
+        push_clamped(
+            out,
+            PhysicalRect::new(
+                pt.x - mb.x - end_pad,
+                pt.y - mb.y - end_pad,
+                end_side,
+                end_side,
+            ),
+            mon_local,
+        );
+    }
+    let mid = crate::canvas::quad_bezier_midpoint(start, control, end);
+    let curve_pad = (8.5 * scale + 3.0).ceil() as i32;
+    let curve_side = (curve_pad * 2 + 1) as u32;
+    push_clamped(
+        out,
+        PhysicalRect::new(
+            mid.x - mb.x - curve_pad,
+            mid.y - mb.y - curve_pad,
+            curve_side,
+            curve_side,
+        ),
+        mon_local,
+    );
+}
+
 pub(super) fn collect_polyline_handle_bounds(
     points: &[PhysicalPoint],
+    controls: &[Option<PhysicalPoint>],
+    is_draft: bool,
     mb: PhysicalRect,
     scale: f32,
     mon_local: PhysicalRect,
@@ -198,6 +238,24 @@ pub(super) fn collect_polyline_handle_bounds(
             PhysicalRect::new(pt.x - mb.x - pad, pt.y - mb.y - pad, side, side),
             mon_local,
         );
+    }
+    if !is_draft {
+        let curve_pad = (8.5 * scale + 3.0).ceil() as i32;
+        let curve_side = (curve_pad * 2 + 1) as u32;
+        for (seg_idx, w) in points.windows(2).enumerate() {
+            let ctrl = controls.get(seg_idx).copied().flatten();
+            let mid = crate::canvas::quad_bezier_midpoint(w[0], ctrl, w[1]);
+            push_clamped(
+                out,
+                PhysicalRect::new(
+                    mid.x - mb.x - curve_pad,
+                    mid.y - mb.y - curve_pad,
+                    curve_side,
+                    curve_side,
+                ),
+                mon_local,
+            );
+        }
     }
 }
 
@@ -1613,13 +1671,40 @@ pub(super) fn draw_active_shape_handles(
             }
             return;
         }
-        let poly_pts: Option<&[PhysicalPoint]> = session
-            .canvas
-            .polyline_draft
-            .as_ref()
-            .map(|d| d.points.as_slice())
-            .or_else(|| session.canvas.active_polyline());
-        if let Some(pts) = poly_pts {
+        if let Some((start, end, control)) = session.canvas.active_arrow() {
+            let r = 4.4 * scale;
+            let stroke = (1.6 * scale).max(1.4);
+            for pt in [start, end] {
+                let lx = (pt.x - mb.x) as f32;
+                let ly = (pt.y - mb.y) as f32;
+                surface.fill_circle(lx, ly, r, WHITE);
+                surface.stroke_circle(lx, ly, r, stroke, ACCENT);
+            }
+            let mid = crate::canvas::quad_bezier_midpoint(start, control, end);
+            let mx = (mid.x - mb.x) as f32;
+            let my = (mid.y - mb.y) as f32;
+            let curve_hot = session.drag == DragMode::BendingArrow
+                || session.hit_active_arrow(session.cursor) == Some(ArrowHit::CurveControl);
+            if curve_hot {
+                surface.fill_circle(mx, my, 8.2 * scale, ACCENT_SOFT);
+            }
+            surface.fill_circle(mx, my, 4.6 * scale, WHITE);
+            surface.stroke_circle(mx, my, 4.6 * scale, stroke, ACCENT);
+            surface.fill_circle(mx, my, 1.7 * scale, ACCENT);
+            return;
+        }
+        if let Some(pd) = &session.canvas.polyline_draft {
+            let r = 4.2 * scale;
+            let stroke = (1.6 * scale).max(1.4);
+            for &pt in &pd.points {
+                let lx = (pt.x - mb.x) as f32;
+                let ly = (pt.y - mb.y) as f32;
+                surface.fill_circle(lx, ly, r, WHITE);
+                surface.stroke_circle(lx, ly, r, stroke, ACCENT);
+            }
+            return;
+        }
+        if let Some((pts, ctrls)) = session.canvas.active_polyline_with_controls() {
             let r = 4.2 * scale;
             let stroke = (1.6 * scale).max(1.4);
             for &pt in pts {
@@ -1627,6 +1712,25 @@ pub(super) fn draw_active_shape_handles(
                 let ly = (pt.y - mb.y) as f32;
                 surface.fill_circle(lx, ly, r, WHITE);
                 surface.stroke_circle(lx, ly, r, stroke, ACCENT);
+            }
+            let hovered_seg = match session.drag {
+                DragMode::BendingPolylineSegment { seg_index } => Some(seg_index),
+                _ => match session.hit_active_polyline(session.cursor) {
+                    Some(PolylineHit::CurveControl(idx)) => Some(idx),
+                    _ => None,
+                },
+            };
+            for (seg_idx, w) in pts.windows(2).enumerate() {
+                let ctrl = ctrls.get(seg_idx).copied().flatten();
+                let mid = crate::canvas::quad_bezier_midpoint(w[0], ctrl, w[1]);
+                let mx = (mid.x - mb.x) as f32;
+                let my = (mid.y - mb.y) as f32;
+                if hovered_seg == Some(seg_idx) {
+                    surface.fill_circle(mx, my, 8.2 * scale, ACCENT_SOFT);
+                }
+                surface.fill_circle(mx, my, 4.6 * scale, WHITE);
+                surface.stroke_circle(mx, my, 4.6 * scale, stroke, ACCENT);
+                surface.fill_circle(mx, my, 1.7 * scale, ACCENT);
             }
         }
         return;

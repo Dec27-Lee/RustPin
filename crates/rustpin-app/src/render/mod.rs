@@ -24,8 +24,8 @@ use crate::canvas::{
 };
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
-    CaptureSession, ColorFormat, DragMode, PopupLayout, QrBarAction, ShapeHit, StylePopover,
-    StyleWidget, ToolbarAction, ToolbarMenu,
+    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, QrBarAction,
+    ShapeHit, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
 };
 use crate::text::TextRun;
 
@@ -37,9 +37,9 @@ use self::overlays::{
     draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout, magnifier_panel_rect,
 };
 use self::toolbar::{
-    collect_active_shape_bounds, collect_mosaic_rect_bounds, collect_polyline_handle_bounds,
-    collect_style_bar_bounds, collect_toolbar_bounds, draw_active_shape_handles, draw_style_bar,
-    draw_toolbar,
+    collect_active_shape_bounds, collect_arrow_handle_bounds, collect_mosaic_rect_bounds,
+    collect_polyline_handle_bounds, collect_style_bar_bounds, collect_toolbar_bounds,
+    draw_active_shape_handles, draw_style_bar, draw_toolbar,
 };
 /// 预计算单块显示器的压暗底图，原始高亮像素直接从 `session.snapshot` 零拷贝读取，
 /// 兼顾高刷屏拖拽纯 memcpy 流畅度与较低截屏峰值内存（省去一整份全屏原图副本）。
@@ -129,9 +129,17 @@ enum LayerKey {
     MosaicRectHandles {
         rect: PhysicalRect,
     },
+    ArrowHandles {
+        start: PhysicalPoint,
+        end: PhysicalPoint,
+        control: Option<PhysicalPoint>,
+        hovering_curve: bool,
+    },
     PolylineHandles {
         points: Vec<PhysicalPoint>,
+        controls: Vec<Option<PhysicalPoint>>,
         is_draft: bool,
+        hovering_curve: Option<usize>,
     },
     Toolbar {
         bar_rect: PhysicalRect,
@@ -408,25 +416,58 @@ pub fn render_monitor_incremental(
                     &mut curr_rects[LAYER_SHAPE_HANDLES],
                 );
             }
-        } else if let Some(pd) = &session.canvas.polyline_draft {
-            curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::PolylineHandles {
-                points: pd.points.clone(),
-                is_draft: true,
+        } else if let Some((start, end, control)) = session.canvas.active_arrow() {
+            let hovering_curve = session.drag == DragMode::BendingArrow
+                || session.hit_active_arrow(session.cursor) == Some(ArrowHit::CurveControl);
+            curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::ArrowHandles {
+                start,
+                end,
+                control,
+                hovering_curve,
             };
-            collect_polyline_handle_bounds(
-                &pd.points,
+            collect_arrow_handle_bounds(
+                start,
+                end,
+                control,
                 mb,
                 scale,
                 mon_local,
                 &mut curr_rects[LAYER_SHAPE_HANDLES],
             );
-        } else if let Some(pts) = session.canvas.active_polyline() {
+        } else if let Some(pd) = &session.canvas.polyline_draft {
+            curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::PolylineHandles {
+                points: pd.points.clone(),
+                controls: Vec::new(),
+                is_draft: true,
+                hovering_curve: None,
+            };
+            collect_polyline_handle_bounds(
+                &pd.points,
+                &[],
+                true,
+                mb,
+                scale,
+                mon_local,
+                &mut curr_rects[LAYER_SHAPE_HANDLES],
+            );
+        } else if let Some((pts, ctrls)) = session.canvas.active_polyline_with_controls() {
+            let hovering_curve = match session.drag {
+                DragMode::BendingPolylineSegment { seg_index } => Some(seg_index),
+                _ => match session.hit_active_polyline(session.cursor) {
+                    Some(PolylineHit::CurveControl(idx)) => Some(idx),
+                    _ => None,
+                },
+            };
             curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::PolylineHandles {
                 points: pts.to_vec(),
+                controls: ctrls.to_vec(),
                 is_draft: false,
+                hovering_curve,
             };
             collect_polyline_handle_bounds(
                 pts,
+                ctrls,
+                false,
                 mb,
                 scale,
                 mon_local,
@@ -1378,6 +1419,36 @@ mod tests {
         session.on_left_up(PhysicalPoint::new(500, 310));
         assert_step(
             "mosaic-rect-active-handles",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
+        // 5.10 箭头绘制、中点拖拽弯曲与句柄增量渲染校验
+        let _ = session.trigger_toolbar(ToolbarAction::SelectArrowGroupTool(ToolKind::Arrow));
+        session.on_left_down(PhysicalPoint::new(360, 340));
+        session.on_mouse_move(PhysicalPoint::new(580, 340));
+        session.on_left_up(PhysicalPoint::new(580, 340));
+        assert_step(
+            "arrow-straight-handles",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.on_left_down(PhysicalPoint::new(470, 340));
+        session.on_mouse_move(PhysicalPoint::new(470, 270));
+        assert_step(
+            "arrow-bent-curve-dragging",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.on_left_up(PhysicalPoint::new(470, 270));
+        assert_step(
+            "arrow-bent-curve-committed",
             &session,
             &mut inc_buf,
             &mut ref_buf,

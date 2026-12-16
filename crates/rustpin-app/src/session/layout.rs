@@ -30,7 +30,11 @@ impl CaptureSession {
                 | DragMode::ResizingShape { .. }
                 | DragMode::MovingMosaicRect { .. }
                 | DragMode::ResizingMosaicRect { .. }
+                | DragMode::MovingArrow { .. }
+                | DragMode::MovingArrowEndpoint { .. }
+                | DragMode::BendingArrow
                 | DragMode::MovingPolylineVertex { .. }
+                | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius

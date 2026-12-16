@@ -90,8 +90,17 @@ pub enum ShapeHit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowHit {
+    Start,
+    End,
+    CurveControl,
+    Shaft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolylineHit {
     Vertex(usize),
+    CurveControl(usize),
     Segment,
 }
 
@@ -129,8 +138,24 @@ pub enum DragMode {
         handle: ResizeHandle,
         origin: PhysicalRect,
     },
+    MovingArrow {
+        origin_start: PhysicalPoint,
+        origin_end: PhysicalPoint,
+        origin_control: Option<PhysicalPoint>,
+        grab: PhysicalPoint,
+    },
+    MovingArrowEndpoint {
+        is_end: bool,
+        origin_start: PhysicalPoint,
+        origin_end: PhysicalPoint,
+        origin_control: Option<PhysicalPoint>,
+    },
+    BendingArrow,
     MovingPolylineVertex {
         index: usize,
+    },
+    BendingPolylineSegment {
+        seg_index: usize,
     },
     MovingPolyline {
         grab: PhysicalPoint,
@@ -403,6 +428,7 @@ pub struct CaptureSession {
     pub hovered_qr: Option<QrBarAction>,
     pub shift_down: bool,
     polyline_drag_origin: Vec<PhysicalPoint>,
+    polyline_drag_controls: Vec<Option<PhysicalPoint>>,
     pub canvas: AnnotationCanvas,
 }
 
@@ -441,6 +467,7 @@ impl CaptureSession {
             hovered_qr: None,
             shift_down: false,
             polyline_drag_origin: Vec::new(),
+            polyline_drag_controls: Vec::new(),
             canvas: AnnotationCanvas::default(),
         };
         session.hovered_snap = session.find_snap_rect(cursor);
@@ -952,7 +979,11 @@ impl CaptureSession {
                 | DragMode::ResizingShape { .. }
                 | DragMode::MovingMosaicRect { .. }
                 | DragMode::ResizingMosaicRect { .. }
+                | DragMode::MovingArrow { .. }
+                | DragMode::MovingArrowEndpoint { .. }
+                | DragMode::BendingArrow
                 | DragMode::MovingPolylineVertex { .. }
+                | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
@@ -1111,19 +1142,57 @@ impl CaptureSession {
         rect.contains(pt).then_some(ShapeHit::Inside)
     }
 
-    /// 命中检测当前活动折线的顶点控点或线段主体（供二次拖拽微调折点/整体移动）。
+    /// 命中检测当前活动箭头的起点、终点、中点曲线控点或箭身主体。
+    pub fn hit_active_arrow(&self, pt: PhysicalPoint) -> Option<ArrowHit> {
+        if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
+            return None;
+        }
+        let (start, end, control) = self.canvas.active_arrow()?;
+        if (pt.x - start.x).abs() <= HANDLE_HIT_RADIUS
+            && (pt.y - start.y).abs() <= HANDLE_HIT_RADIUS
+        {
+            return Some(ArrowHit::Start);
+        }
+        if (pt.x - end.x).abs() <= HANDLE_HIT_RADIUS && (pt.y - end.y).abs() <= HANDLE_HIT_RADIUS {
+            return Some(ArrowHit::End);
+        }
+        let mid = crate::canvas::quad_bezier_midpoint(start, control, end);
+        let dx = pt.x - mid.x;
+        let dy = pt.y - mid.y;
+        if dx * dx + dy * dy <= 10 * 10 {
+            return Some(ArrowHit::CurveControl);
+        }
+        let tol = (self.canvas.thickness * 0.5 + 8.0).max(10.0);
+        if crate::canvas::dist_to_quad_bezier(pt, start, control, end) <= tol {
+            return Some(ArrowHit::Shaft);
+        }
+        None
+    }
+
+    /// 命中检测当前活动折线的顶点控点、线段中点弯曲控点或线段主体（供二次拖拽微调折点/拉弯/整体移动）。
     pub fn hit_active_polyline(&self, pt: PhysicalPoint) -> Option<PolylineHit> {
         if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
             return None;
         }
-        let pts = self.canvas.active_polyline()?;
+        let (pts, controls) = self.canvas.active_polyline_with_controls()?;
         for (i, &v) in pts.iter().enumerate() {
             if (pt.x - v.x).abs() <= HANDLE_HIT_RADIUS && (pt.y - v.y).abs() <= HANDLE_HIT_RADIUS {
                 return Some(PolylineHit::Vertex(i));
             }
         }
-        for w in pts.windows(2) {
-            if point_to_segment_dist(pt, w[0], w[1]) <= (self.canvas.thickness * 0.5).max(8.0) {
+        for (seg_idx, w) in pts.windows(2).enumerate() {
+            let ctrl = controls.get(seg_idx).copied().flatten();
+            let mid = crate::canvas::quad_bezier_midpoint(w[0], ctrl, w[1]);
+            let dx = pt.x - mid.x;
+            let dy = pt.y - mid.y;
+            if dx * dx + dy * dy <= 10 * 10 {
+                return Some(PolylineHit::CurveControl(seg_idx));
+            }
+        }
+        let tol = (self.canvas.thickness * 0.5 + 6.0).max(9.0);
+        for (seg_idx, w) in pts.windows(2).enumerate() {
+            let ctrl = controls.get(seg_idx).copied().flatten();
+            if crate::canvas::dist_to_quad_bezier(pt, w[0], ctrl, w[1]) <= tol {
                 return Some(PolylineHit::Segment);
             }
         }
@@ -1158,6 +1227,58 @@ impl CaptureSession {
                     }
                     return;
                 }
+            }
+            if let Some(shape_rect) = self.canvas.select_shape_at(pt) {
+                self.drag = DragMode::MovingShape {
+                    origin: shape_rect,
+                    grab: pt,
+                };
+                return;
+            }
+        }
+        if self.canvas.active_tool == Some(ToolKind::Arrow) {
+            if let Some((start, end, control)) = self.canvas.active_arrow() {
+                if let Some(hit) = self.hit_active_arrow(pt) {
+                    match hit {
+                        ArrowHit::Start => {
+                            self.drag = DragMode::MovingArrowEndpoint {
+                                is_end: false,
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                            };
+                        }
+                        ArrowHit::End => {
+                            self.drag = DragMode::MovingArrowEndpoint {
+                                is_end: true,
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                            };
+                        }
+                        ArrowHit::CurveControl => {
+                            self.drag = DragMode::BendingArrow;
+                        }
+                        ArrowHit::Shaft => {
+                            self.drag = DragMode::MovingArrow {
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                                grab: pt,
+                            };
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some((start, end, control)) = self.canvas.select_arrow_at(pt) {
+                self.drag = DragMode::MovingArrow {
+                    origin_start: start,
+                    origin_end: end,
+                    origin_control: control,
+                    grab: pt,
+                };
+                return;
             }
         }
         if self.canvas.active_tool == Some(ToolKind::Mosaic)
@@ -1197,12 +1318,24 @@ impl CaptureSession {
                     PolylineHit::Vertex(index) => {
                         self.drag = DragMode::MovingPolylineVertex { index };
                     }
+                    PolylineHit::CurveControl(seg_index) => {
+                        self.drag = DragMode::BendingPolylineSegment { seg_index };
+                    }
                     PolylineHit::Segment => {
-                        if let Some(pts) = self.canvas.active_polyline() {
+                        if let Some((pts, ctrls)) = self.canvas.active_polyline_with_controls() {
                             self.polyline_drag_origin = pts.to_vec();
+                            self.polyline_drag_controls = ctrls.to_vec();
                             self.drag = DragMode::MovingPolyline { grab: pt };
                         }
                     }
+                }
+                return;
+            }
+            if self.canvas.select_polyline_at(pt) {
+                if let Some((pts, ctrls)) = self.canvas.active_polyline_with_controls() {
+                    self.polyline_drag_origin = pts.to_vec();
+                    self.polyline_drag_controls = ctrls.to_vec();
+                    self.drag = DragMode::MovingPolyline { grab: pt };
                 }
                 return;
             }
@@ -1359,6 +1492,77 @@ impl CaptureSession {
                     }
                 }
             }
+            DragMode::MovingArrow {
+                origin_start,
+                origin_end,
+                origin_control,
+                grab,
+            } => {
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                let min_x = origin_start.x.min(origin_end.x);
+                let max_x = origin_start.x.max(origin_end.x);
+                let min_y = origin_start.y.min(origin_end.y);
+                let max_y = origin_start.y.max(origin_end.y);
+                let dx = (pt.x - grab.x)
+                    .clamp(clamp_bounds.x - min_x, (clamp_bounds.right() - 1) - max_x);
+                let dy = (pt.y - grab.y)
+                    .clamp(clamp_bounds.y - min_y, (clamp_bounds.bottom() - 1) - max_y);
+                let next_start = PhysicalPoint::new(origin_start.x + dx, origin_start.y + dy);
+                let next_end = PhysicalPoint::new(origin_end.x + dx, origin_end.y + dy);
+                let next_ctrl = origin_control.map(|c| PhysicalPoint::new(c.x + dx, c.y + dy));
+                self.canvas
+                    .update_active_arrow(next_start, next_end, next_ctrl);
+            }
+            DragMode::MovingArrowEndpoint {
+                is_end,
+                origin_start,
+                origin_end,
+                origin_control,
+            } => {
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                let mut target = PhysicalPoint::new(
+                    pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
+                    pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                );
+                let fixed = if is_end { origin_start } else { origin_end };
+                if self.shift_down {
+                    let snapped = crate::canvas::snap_45_degrees(fixed, target);
+                    target = PhysicalPoint::new(
+                        snapped.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
+                        snapped.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                    );
+                }
+                let (next_start, next_end, dx, dy) = if is_end {
+                    (
+                        origin_start,
+                        target,
+                        target.x - origin_end.x,
+                        target.y - origin_end.y,
+                    )
+                } else {
+                    (
+                        target,
+                        origin_end,
+                        target.x - origin_start.x,
+                        target.y - origin_start.y,
+                    )
+                };
+                let next_ctrl =
+                    origin_control.map(|c| PhysicalPoint::new(c.x + dx / 2, c.y + dy / 2));
+                self.canvas
+                    .update_active_arrow(next_start, next_end, next_ctrl);
+            }
+            DragMode::BendingArrow => {
+                if let Some((start, end, _)) = self.canvas.active_arrow() {
+                    let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                    let target = PhysicalPoint::new(
+                        pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
+                        pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                    );
+                    let next_ctrl = crate::canvas::quad_control_from_midpoint(start, target, end);
+                    self.canvas.update_active_arrow(start, end, next_ctrl);
+                }
+            }
             DragMode::MovingPolylineVertex { index } => {
                 let clamp = self.selection.unwrap_or(bounds);
                 let mut target = PhysicalPoint::new(
@@ -1383,10 +1587,26 @@ impl CaptureSession {
                 }
                 self.canvas.update_active_polyline_vertex(index, target);
             }
+            DragMode::BendingPolylineSegment { seg_index } => {
+                if let Some(pts) = self.canvas.active_polyline() {
+                    if let (Some(&a), Some(&b)) = (pts.get(seg_index), pts.get(seg_index + 1)) {
+                        let clamp_bounds =
+                            self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                        let target = PhysicalPoint::new(
+                            pt.x.clamp(clamp_bounds.x, clamp_bounds.right() - 1),
+                            pt.y.clamp(clamp_bounds.y, clamp_bounds.bottom() - 1),
+                        );
+                        let next_ctrl = crate::canvas::quad_control_from_midpoint(a, target, b);
+                        self.canvas
+                            .update_active_polyline_curve(seg_index, next_ctrl);
+                    }
+                }
+            }
             DragMode::MovingPolyline { grab } => {
                 let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
                 self.canvas.translate_active_polyline(
                     &self.polyline_drag_origin,
+                    &self.polyline_drag_controls,
                     pt.x - grab.x,
                     pt.y - grab.y,
                     clamp_bounds,
@@ -1450,7 +1670,11 @@ impl CaptureSession {
                 | DragMode::ResizingShape { .. }
                 | DragMode::MovingMosaicRect { .. }
                 | DragMode::ResizingMosaicRect { .. }
+                | DragMode::MovingArrow { .. }
+                | DragMode::MovingArrowEndpoint { .. }
+                | DragMode::BendingArrow
                 | DragMode::MovingPolylineVertex { .. }
+                | DragMode::BendingPolylineSegment { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
@@ -1487,6 +1711,58 @@ impl CaptureSession {
                     self.hovered_action = self.hit_toolbar(pt);
                     return;
                 }
+            }
+            if let Some(shape_rect) = self.canvas.select_shape_at(pt) {
+                self.drag = DragMode::MovingShape {
+                    origin: shape_rect,
+                    grab: pt,
+                };
+                return;
+            }
+        }
+        if self.canvas.active_tool == Some(ToolKind::Arrow) {
+            if let Some((start, end, control)) = self.canvas.active_arrow() {
+                if let Some(hit) = self.hit_active_arrow(pt) {
+                    match hit {
+                        ArrowHit::Start => {
+                            self.drag = DragMode::MovingArrowEndpoint {
+                                is_end: false,
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                            };
+                        }
+                        ArrowHit::End => {
+                            self.drag = DragMode::MovingArrowEndpoint {
+                                is_end: true,
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                            };
+                        }
+                        ArrowHit::CurveControl => {
+                            self.drag = DragMode::BendingArrow;
+                        }
+                        ArrowHit::Shaft => {
+                            self.drag = DragMode::MovingArrow {
+                                origin_start: start,
+                                origin_end: end,
+                                origin_control: control,
+                                grab: pt,
+                            };
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some((start, end, control)) = self.canvas.select_arrow_at(pt) {
+                self.drag = DragMode::MovingArrow {
+                    origin_start: start,
+                    origin_end: end,
+                    origin_control: control,
+                    grab: pt,
+                };
+                return;
             }
         }
 
@@ -1645,22 +1921,6 @@ impl CaptureSession {
     pub fn confirm_copy_color(&self) -> Option<CaptureOutcome> {
         self.formatted_color().map(CaptureOutcome::CopyColor)
     }
-}
-
-fn point_to_segment_dist(pt: PhysicalPoint, a: PhysicalPoint, b: PhysicalPoint) -> f32 {
-    let ax = a.x as f32;
-    let ay = a.y as f32;
-    let vx = (b.x - a.x) as f32;
-    let vy = (b.y - a.y) as f32;
-    let len_sq = vx * vx + vy * vy;
-    let t = if len_sq > 1e-4 {
-        (((pt.x as f32 - ax) * vx + (pt.y as f32 - ay) * vy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = pt.x as f32 - (ax + vx * t);
-    let dy = pt.y as f32 - (ay + vy * t);
-    (dx * dx + dy * dy).sqrt()
 }
 
 fn resize_rect(origin: PhysicalRect, handle: ResizeHandle, pt: PhysicalPoint) -> PhysicalRect {
@@ -2214,6 +2474,120 @@ mod tests {
         assert_eq!(
             s.canvas.active_mosaic_rect(),
             Some(PhysicalRect::new(170, 160, 130, 100))
+        );
+    }
+
+    #[test]
+    fn shapes_arrows_and_lines_support_post_draw_reedit_and_curve_bending() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(80, 80, 620, 420));
+
+        // 1. 画两个形状后，再次点击第一个形状的边框可重新选中并缩放移动
+        s.canvas.select_tool(ToolKind::Shape);
+        s.on_left_down(PhysicalPoint::new(120, 120));
+        s.on_mouse_move(PhysicalPoint::new(280, 240));
+        s.on_left_up(PhysicalPoint::new(280, 240));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, r, _)| r),
+            Some(PhysicalRect::new(120, 120, 160, 120))
+        );
+
+        s.on_left_down(PhysicalPoint::new(360, 260));
+        s.on_mouse_move(PhysicalPoint::new(540, 380));
+        s.on_left_up(PhysicalPoint::new(540, 380));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, r, _)| r),
+            Some(PhysicalRect::new(360, 260, 180, 120))
+        );
+
+        // 点击第一个形状顶边 -> 重新选中并拖拽平移 (+20, +10)
+        s.on_left_down(PhysicalPoint::new(200, 120));
+        s.on_mouse_move(PhysicalPoint::new(220, 130));
+        s.on_left_up(PhysicalPoint::new(220, 130));
+        assert_eq!(
+            s.canvas.active_shape().map(|(_, r, _)| r),
+            Some(PhysicalRect::new(140, 130, 160, 120))
+        );
+
+        // 2. 画箭头后拖拽中点弯曲为二次贝塞尔曲线，并支持端点微调与二次点选
+        s.canvas.select_tool(ToolKind::Arrow);
+        s.on_left_down(PhysicalPoint::new(150, 320));
+        s.on_mouse_move(PhysicalPoint::new(350, 320));
+        s.on_left_up(PhysicalPoint::new(350, 320));
+        let (st, ed, ctrl) = s.canvas.active_arrow().expect("arrow should be active");
+        assert_eq!(
+            (st, ed, ctrl),
+            (
+                PhysicalPoint::new(150, 320),
+                PhysicalPoint::new(350, 320),
+                None
+            )
+        );
+
+        // 拖拽箭头中点 (250, 320) 向上弯曲至 (250, 260)
+        s.on_left_down(PhysicalPoint::new(250, 320));
+        s.on_mouse_move(PhysicalPoint::new(250, 260));
+        s.on_left_up(PhysicalPoint::new(250, 260));
+        let (st, ed, ctrl) = s.canvas.active_arrow().unwrap();
+        assert!(ctrl.is_some());
+        assert_eq!(
+            crate::canvas::quad_bezier_midpoint(st, ctrl, ed),
+            PhysicalPoint::new(250, 260)
+        );
+
+        // 再画第二条箭头，然后点击第一条弯曲箭头的拱顶重新选中它
+        s.on_left_down(PhysicalPoint::new(400, 150));
+        s.on_mouse_move(PhysicalPoint::new(560, 180));
+        s.on_left_up(PhysicalPoint::new(560, 180));
+        assert_eq!(
+            s.canvas.active_arrow().unwrap().0,
+            PhysicalPoint::new(400, 150)
+        );
+
+        s.on_left_down(PhysicalPoint::new(250, 260));
+        s.on_left_up(PhysicalPoint::new(250, 260));
+        assert_eq!(
+            s.canvas.active_arrow().unwrap().0,
+            PhysicalPoint::new(150, 320)
+        );
+
+        // 把中点拖回弦中点附近，应自动吸附恢复为直线
+        s.on_left_down(PhysicalPoint::new(250, 260));
+        s.on_mouse_move(PhysicalPoint::new(252, 319));
+        s.on_left_up(PhysicalPoint::new(252, 319));
+        assert_eq!(s.canvas.active_arrow().unwrap().2, None);
+
+        // 3. 直线/折线同样支持拖拽中点变为平滑曲线并正确光栅化到拱顶像素
+        s.canvas.select_tool(ToolKind::Polyline);
+        s.canvas.set_color(Rgba::new(255, 0, 0, 255));
+        s.on_left_down(PhysicalPoint::new(160, 420));
+        s.on_mouse_move(PhysicalPoint::new(360, 420));
+        s.on_left_up(PhysicalPoint::new(360, 420));
+        let (_, ctrls) = s
+            .canvas
+            .active_polyline_with_controls()
+            .expect("line active");
+        assert_eq!(ctrls, &[None]);
+
+        s.on_left_down(PhysicalPoint::new(260, 420));
+        s.on_mouse_move(PhysicalPoint::new(260, 360));
+        s.on_left_up(PhysicalPoint::new(260, 360));
+        let (pts, ctrls) = s.canvas.active_polyline_with_controls().unwrap();
+        assert_eq!(
+            crate::canvas::quad_bezier_midpoint(pts[0], ctrls[0], pts[1]),
+            PhysicalPoint::new(260, 360)
+        );
+
+        let mut frame = CapturedFrame::new(
+            PhysicalRect::new(80, 80, 620, 420),
+            vec![255u8; 620 * 420 * 4],
+        )
+        .unwrap();
+        s.canvas.composite_onto_frame(&mut frame);
+        let apex_px = frame.pixel_at_global(PhysicalPoint::new(260, 360)).unwrap();
+        assert!(
+            apex_px.r > 200 && apex_px.g < 120,
+            "curved polyline apex should render red pixels, got {apex_px:?}"
         );
     }
 }
