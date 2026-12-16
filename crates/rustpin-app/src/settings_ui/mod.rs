@@ -18,7 +18,8 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
-    PlatformError, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+    PlatformError, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY, DEFAULT_QUICK_COPY_HOTKEY,
+    DEFAULT_TOGGLE_PINS_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -29,9 +30,10 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::Ime::ImmGetVirtualKey;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
-    VK_SHIFT, VK_SNAPSHOT,
+    GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, MAPVK_VSC_TO_VK, VK_CONTROL,
+    VK_ESCAPE, VK_MENU, VK_PROCESSKEY, VK_RETURN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetSystemMetrics,
@@ -257,6 +259,7 @@ pub(super) enum PathField {
 pub struct ActiveHotkeys {
     pub capture: String,
     pub capture_extra: Vec<Option<String>>,
+    pub quick_copy: Option<String>,
     pub pin: Option<String>,
     pub toggle_pins: Option<String>,
 }
@@ -266,6 +269,7 @@ pub(super) enum HotkeyTarget {
     Capture,
     CaptureExtra(usize),
     NewCaptureExtra,
+    QuickCopy,
     Pin,
     TogglePins,
 }
@@ -1594,6 +1598,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                         persist_config(st, "已恢复默认快捷键", false);
                                     }
                                 }
+                                HotkeyTarget::QuickCopy => {
+                                    if !st.config.hotkey_quick_copy.is_empty() {
+                                        st.config.hotkey_quick_copy.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
                                 HotkeyTarget::Pin => {
                                     if !st.config.hotkey_pin.is_empty() {
                                         st.config.hotkey_pin.clear();
@@ -1757,7 +1767,24 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = wparam.0 as u16;
+            let raw_vk = wparam.0 as u16;
+            // 中文输入法激活时按下字母或 ~ 会收到 VK_PROCESSKEY (0xE5)，需还原真实物理虚拟键码。
+            let vk = if raw_vk == VK_PROCESSKEY.0 {
+                let imm_vk = ImmGetVirtualKey(hwnd);
+                if imm_vk != 0 && imm_vk != VK_PROCESSKEY.0 as u32 {
+                    imm_vk as u16
+                } else {
+                    let scan = ((lparam.0 >> 16) & 0xFF) as u32;
+                    let mapped = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK);
+                    if mapped != 0 {
+                        mapped as u16
+                    } else {
+                        raw_vk
+                    }
+                }
+            } else {
+                raw_vk
+            };
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -1831,12 +1858,20 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
                                     st.config.hotkey_capture_extra.push(formatted);
                                 }
                             }
+                            HotkeyTarget::QuickCopy => st.config.hotkey_quick_copy = formatted,
                             HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
                             HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
                         }
                         st.recording_hotkey = None;
                         persist_config(st, "全局快捷键已生效", false);
                     }
+                } else if !matches!(vk as u32, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
+                    set_notice(
+                        st,
+                        NoticeKind::Warning,
+                        "字母/数字键需搭配 Ctrl / Alt / Shift 组合使用（单键支持 ~ / F1~F24 / PrintScreen / 小键盘）",
+                        false,
+                    );
                 }
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -2227,13 +2262,20 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
             return true;
         }
     }
+    if exclude != HotkeyTarget::QuickCopy
+        && canonical_hotkey_label(&cfg.hotkey_quick_copy, DEFAULT_QUICK_COPY_HOTKEY)
+            .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
     if exclude != HotkeyTarget::Pin
-        && canonical_hotkey_label(&cfg.hotkey_pin, "F3").eq_ignore_ascii_case(candidate)
+        && canonical_hotkey_label(&cfg.hotkey_pin, DEFAULT_PIN_HOTKEY)
+            .eq_ignore_ascii_case(candidate)
     {
         return true;
     }
     if exclude != HotkeyTarget::TogglePins
-        && canonical_hotkey_label(&cfg.hotkey_toggle_pins, "Shift+F3")
+        && canonical_hotkey_label(&cfg.hotkey_toggle_pins, DEFAULT_TOGGLE_PINS_HOTKEY)
             .eq_ignore_ascii_case(candidate)
     {
         return true;

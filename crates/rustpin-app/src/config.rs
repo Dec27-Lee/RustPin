@@ -133,6 +133,7 @@ pub struct AppConfig {
     pub history_limit: usize,
     pub hotkey_capture: String,
     pub hotkey_capture_extra: Vec<String>,
+    pub hotkey_quick_copy: String,
     pub hotkey_pin: String,
     pub hotkey_toggle_pins: String,
     pub recent_colors: Vec<String>,
@@ -176,6 +177,7 @@ impl Default for AppConfig {
             history_limit: 50,
             hotkey_capture: String::new(),
             hotkey_capture_extra: Vec::new(),
+            hotkey_quick_copy: String::new(),
             hotkey_pin: String::new(),
             hotkey_toggle_pins: String::new(),
             recent_colors: Vec::new(),
@@ -474,6 +476,10 @@ impl AppConfig {
             ));
         }
         out.push_str(&format!(
+            "hotkey_quick_copy = \"{}\"\n",
+            escape_toml(&self.hotkey_quick_copy)
+        ));
+        out.push_str(&format!(
             "hotkey_pin = \"{}\"\n",
             escape_toml(&self.hotkey_pin)
         ));
@@ -705,6 +711,7 @@ impl AppConfig {
                         .map(ToString::to_string)
                         .collect();
                 }
+                "hotkey_quick_copy" => cfg.hotkey_quick_copy = unescape_toml(val),
                 "hotkey_pin" => cfg.hotkey_pin = unescape_toml(val),
                 "hotkey_toggle_pins" => cfg.hotkey_toggle_pins = unescape_toml(val),
                 "recent_colors" => {
@@ -1331,6 +1338,7 @@ mod tests {
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),
             hotkey_capture_extra: vec!["PrintScreen".into(), "Ctrl+Shift+S".into()],
+            hotkey_quick_copy: "Ctrl+~".into(),
             hotkey_pin: "Ctrl+Alt+P".into(),
             hotkey_toggle_pins: "Ctrl+Shift+H".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],

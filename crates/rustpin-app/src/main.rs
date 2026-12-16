@@ -38,14 +38,14 @@ use rustpin_platform::{
     PlatformError, SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT,
     CMD_HISTORY, CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN,
     CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID,
-    HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
     SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -69,6 +69,7 @@ struct AppController {
     tray: TrayIcon,
     capture_hotkey: Option<HotKeyRegistration>,
     capture_extra_hotkeys: Vec<Option<HotKeyRegistration>>,
+    quick_copy_hotkey: Option<HotKeyRegistration>,
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
@@ -128,6 +129,10 @@ impl AppController {
                 .iter()
                 .map(|reg| reg.as_ref().map(|h| h.label().to_string()))
                 .collect(),
+            quick_copy: self
+                .quick_copy_hotkey
+                .as_ref()
+                .map(|h| h.label().to_string()),
             pin: self.pin_hotkey.as_ref().map(|h| h.label().to_string()),
             toggle_pins: self
                 .toggle_pins_hotkey
@@ -172,6 +177,7 @@ impl AppController {
     fn rebind_hotkeys(&mut self) -> Option<String> {
         self.capture_hotkey = None;
         self.capture_extra_hotkeys.clear();
+        self.quick_copy_hotkey = None;
         self.pin_hotkey = None;
         self.toggle_pins_hotkey = None;
 
@@ -188,6 +194,13 @@ impl AppController {
         self.capture_extra_hotkeys = extra_regs;
         any_conflict |= extra_conflict;
 
+        match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy) {
+            Ok(reg) => self.quick_copy_hotkey = Some(reg),
+            Err(err) => {
+                warn!("failed to bind quick-copy hotkey: {err}");
+                any_conflict = true;
+            }
+        }
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
             Ok(reg) => self.pin_hotkey = Some(reg),
             Err(err) => {
@@ -212,6 +225,7 @@ impl AppController {
     fn apply_config(&mut self, next: AppConfig) -> (ActiveHotkeys, Option<String>) {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
             || self.config.hotkey_capture_extra != next.hotkey_capture_extra
+            || self.config.hotkey_quick_copy != next.hotkey_quick_copy
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
         let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
@@ -273,6 +287,67 @@ impl AppController {
             }
         }
     }
+
+    /// 一键截取当前鼠标所在显示器画面并直接写入剪贴板（不弹出选区蒙层）。
+    fn quick_copy_screen_to_clipboard(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let monitors = match enumerate_monitors() {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => {
+                warn!("no display monitors detected for quick copy");
+                return;
+            }
+            Err(err) => {
+                error!("monitor enumeration failed for quick copy: {err}");
+                return;
+            }
+        };
+
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let cursor_pt = PhysicalPoint::new(cursor.x, cursor.y);
+        let target_rect = monitors
+            .iter()
+            .find(|m| m.bounds.contains(cursor_pt))
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .unwrap_or(&monitors[0])
+            .bounds;
+
+        let snapshot = match capture_desktop(&monitors) {
+            Ok(frame) => frame,
+            Err(err) => {
+                error!("desktop capture failed for quick copy: {err}");
+                return;
+            }
+        };
+        let Some(frame) = capture_image(snapshot, target_rect) else {
+            return;
+        };
+
+        match write_image_to_clipboard(&frame) {
+            Ok(()) => {
+                self.archive_capture(&frame, "quick_copy", true);
+                toast::show_pill_toast(format!(
+                    "已一键截图到剪贴板 · {} × {}",
+                    frame.width(),
+                    frame.height()
+                ));
+                info!(
+                    width = frame.width(),
+                    height = frame.height(),
+                    "quick-copied active monitor to clipboard"
+                );
+            }
+            Err(err) => {
+                error!("failed to copy quick screenshot to clipboard: {err}");
+                toast::show_pill_toast("写入剪贴板失败".into());
+            }
+        }
+        memory::reclaim_after_transient_close();
+    }
+
     fn start_capture(&mut self) {
         if self.overlay.is_some() {
             return;
@@ -579,6 +654,8 @@ fn run_app() -> Result<(), PlatformError> {
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
     let (capture_extra_hotkeys, _) =
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
+    let quick_copy_hotkey =
+        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok();
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
@@ -599,6 +676,7 @@ fn run_app() -> Result<(), PlatformError> {
         tray,
         capture_hotkey,
         capture_extra_hotkeys,
+        quick_copy_hotkey,
         pin_hotkey,
         toggle_pins_hotkey,
         overlay: None,
@@ -663,6 +741,7 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             match wparam.0 as i32 {
                 id if is_capture_hotkey_id(id) => controller.borrow_mut().start_capture(),
+                HOTKEY_QUICK_COPY_ID => controller.borrow_mut().quick_copy_screen_to_clipboard(),
                 HOTKEY_PIN_ID => {
                     if let Err(err) = crate::pin::pin_from_clipboard() {
                         error!("failed to pin clipboard: {err}");

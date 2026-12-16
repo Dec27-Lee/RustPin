@@ -10,10 +10,12 @@ use crate::error::PlatformError;
 pub const HOTKEY_CAPTURE_ID: i32 = 1;
 pub const HOTKEY_PIN_ID: i32 = 2;
 pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
+pub const HOTKEY_QUICK_COPY_ID: i32 = 4;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
 pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
+pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "Ctrl+~";
 pub const DEFAULT_PIN_HOTKEY: &str = "F3";
 pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
 
@@ -32,12 +34,19 @@ pub struct ParsedHotKey {
 }
 
 fn is_standalone_safe_vk(vk: u32) -> bool {
-    (0x70..=0x7B).contains(&vk) || matches!(vk, 0x2C | 0x2D | 0x13)
+    // 放开 ~ (`0xC0`)、F1~F24、PrintScreen/Insert/Delete/Pause/ScrollLock、导航键与数字小键盘，
+    // 仍拦截裸字母/主键盘数字/空格/Tab，防止全局劫持日常打字。
+    (0x70..=0x87).contains(&vk)
+        || (0x60..=0x6F).contains(&vk)
+        || matches!(vk, 0xC0 | 0x2C | 0x2D | 0x2E | 0x13 | 0x91 | 0x21..=0x24)
 }
 
 fn vk_to_key_name(vk: u32) -> Option<String> {
-    if (0x70..=0x7B).contains(&vk) {
+    if (0x70..=0x87).contains(&vk) {
         return Some(format!("F{}", vk - 0x70 + 1));
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("Num{}", vk - 0x60));
     }
     if (b'A' as u32..=b'Z' as u32).contains(&vk) || (b'0' as u32..=b'9' as u32).contains(&vk) {
         return Some((vk as u8 as char).to_string());
@@ -47,6 +56,7 @@ fn vk_to_key_name(vk: u32) -> Option<String> {
         0x2D => "Insert",
         0x2E => "Delete",
         0x13 => "Pause",
+        0x91 => "ScrollLock",
         0x24 => "Home",
         0x23 => "End",
         0x21 => "PageUp",
@@ -57,6 +67,11 @@ fn vk_to_key_name(vk: u32) -> Option<String> {
         0x28 => "Down",
         0x25 => "Left",
         0x27 => "Right",
+        0x6A => "NumMul",
+        0x6B => "NumAdd",
+        0x6D => "NumSub",
+        0x6E => "NumDot",
+        0x6F => "NumDiv",
         0xBC => ",",
         0xBE => ".",
         0xBD => "-",
@@ -65,7 +80,7 @@ fn vk_to_key_name(vk: u32) -> Option<String> {
         0xDD => "]",
         0xBA => ";",
         0xDE => "'",
-        0xC0 => "`",
+        0xC0 => "~",
         0xBF => "/",
         0xDC => "\\",
         _ => return None,
@@ -83,8 +98,15 @@ fn key_name_to_vk(token: &str) -> Option<u32> {
     }
     if let Some(num) = upper.strip_prefix('F') {
         if let Ok(n) = num.parse::<u32>() {
-            if (1..=12).contains(&n) {
+            if (1..=24).contains(&n) {
                 return Some(0x70 + n - 1);
+            }
+        }
+    }
+    if let Some(num) = upper.strip_prefix("NUM") {
+        if let Ok(n) = num.parse::<u32>() {
+            if n <= 9 {
+                return Some(0x60 + n);
             }
         }
     }
@@ -93,6 +115,7 @@ fn key_name_to_vk(token: &str) -> Option<u32> {
         "INSERT" | "INS" => Some(0x2D),
         "DELETE" | "DEL" => Some(0x2E),
         "PAUSE" => Some(0x13),
+        "SCROLLLOCK" | "SCROLL" => Some(0x91),
         "HOME" => Some(0x24),
         "END" => Some(0x23),
         "PAGEUP" | "PGUP" => Some(0x21),
@@ -103,6 +126,11 @@ fn key_name_to_vk(token: &str) -> Option<u32> {
         "DOWN" => Some(0x28),
         "LEFT" => Some(0x25),
         "RIGHT" => Some(0x27),
+        "NUMMUL" | "NUM*" => Some(0x6A),
+        "NUMADD" => Some(0x6B),
+        "NUMSUB" | "NUM-" => Some(0x6D),
+        "NUMDOT" | "NUM." => Some(0x6E),
+        "NUMDIV" | "NUM/" => Some(0x6F),
         "," | "COMMA" => Some(0xBC),
         "." | "PERIOD" => Some(0xBE),
         "-" | "MINUS" => Some(0xBD),
@@ -111,7 +139,7 @@ fn key_name_to_vk(token: &str) -> Option<u32> {
         "]" => Some(0xDD),
         ";" => Some(0xBA),
         "'" => Some(0xDE),
-        "`" => Some(0xC0),
+        "~" | "`" | "TILDE" | "GRAVE" => Some(0xC0),
         "/" => Some(0xBF),
         "\\" => Some(0xDC),
         _ => None,
@@ -215,6 +243,16 @@ impl HotKeyRegistration {
         Self::register_spec(hwnd, HOTKEY_CAPTURE_EXTRA_BASE_ID + index as i32, spec)
     }
 
+    /// 注册全局一键截图到剪贴板快捷键（默认 `Ctrl+~` 或用户自定义快捷键）。
+    pub fn register_quick_copy(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
+        Self::register_single(
+            hwnd,
+            HOTKEY_QUICK_COPY_ID,
+            preferred,
+            DEFAULT_QUICK_COPY_HOTKEY,
+        )
+    }
+
     /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
     pub fn register_pin(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
         Self::register_single(hwnd, HOTKEY_PIN_ID, preferred, DEFAULT_PIN_HOTKEY)
@@ -301,6 +339,29 @@ mod tests {
         let toggle = parse_hotkey("Shift+F3").unwrap();
         assert_eq!(toggle.label, "Shift+F3");
         assert_eq!(toggle.vk, 0x72);
+
+        // 支持单独 ~、Ctrl+~ 以及旧版 ` 写法兼容规范化为 ~
+        let tilde = parse_hotkey("~").unwrap();
+        assert_eq!(tilde.label, "~");
+        assert_eq!(tilde.vk, 0xC0);
+        assert_eq!(tilde.modifiers, MOD_NOREPEAT);
+
+        let ctrl_tilde = parse_hotkey("ctrl+`").unwrap();
+        assert_eq!(ctrl_tilde.label, "Ctrl+~");
+        assert_eq!(ctrl_tilde.vk, 0xC0);
+        assert_eq!(
+            ctrl_tilde.modifiers,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0)
+        );
+
+        let default_quick = parse_hotkey(DEFAULT_QUICK_COPY_HOTKEY).unwrap();
+        assert_eq!(default_quick.label, "Ctrl+~");
+
+        // 支持 F13~F24、数字小键盘、Home/End/PageUp/PageDown/ScrollLock 单键绑定
+        assert_eq!(parse_hotkey("F13").unwrap().label, "F13");
+        assert_eq!(parse_hotkey("Num5").unwrap().label, "Num5");
+        assert_eq!(parse_hotkey("Home").unwrap().label, "Home");
+        assert_eq!(parse_hotkey("ScrollLock").unwrap().label, "ScrollLock");
     }
 
     #[test]

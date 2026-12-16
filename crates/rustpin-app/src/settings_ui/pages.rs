@@ -938,7 +938,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         y: cy,
         width: ctx.content_w,
         height: (28.0 * s).round() as i32,
-        text: "全局快捷键（点击按键框录制，支持 F1~F12 或 Ctrl / Alt / Shift 组合）".into(),
+        text: "全局快捷键（点击按键框录制，支持 ~ / F1~F24 / PrintScreen / 小键盘，或搭配 Ctrl / Alt / Shift 组合）".into(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
         color: TOOLBAR_ICON,
@@ -989,6 +989,27 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     {
         hk_rows.push(ShortcutRowKind::AddExtra);
     }
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::QuickCopy,
+        label: "一键截图到剪贴板".into(),
+        display: if cfg.hotkey_quick_copy.is_empty() {
+            format!(
+                "默认 ({})",
+                view.active_hotkeys
+                    .quick_copy
+                    .as_deref()
+                    .unwrap_or("未绑定")
+            )
+        } else {
+            view.active_hotkeys
+                .quick_copy
+                .clone()
+                .unwrap_or_else(|| cfg.hotkey_quick_copy.clone())
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::QuickCopy),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_quick_copy.is_empty(),
+    });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Pin,
         label: "剪贴板一键贴图".into(),
