@@ -10,12 +10,13 @@ use rustpin_core::{PhysicalPoint, PhysicalRect};
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, ToolKind,
 };
+use crate::text::{measure_text_width, TextStyle};
 use crate::theme::ToolbarTheme;
 
 use super::{
-    CaptureOutcome, CaptureSession, DragMode, PopupLayout, SliderTarget, StyleAction,
-    StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction, ToolbarButton,
-    ToolbarLayout, ToolbarMenu, ToolbarMenuLayout,
+    CaptureOutcome, CaptureSession, DragMode, PopupLayout, QrBarAction, QrBarLayout, SliderTarget,
+    StyleAction, StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction,
+    ToolbarButton, ToolbarLayout, ToolbarMenu, ToolbarMenuLayout,
 };
 
 impl CaptureSession {
@@ -1128,5 +1129,196 @@ impl CaptureSession {
                 self.style_popover = StylePopover::None;
             }
         }
+    }
+
+    /// 选区内检测到二维码时，在工具栏下方（自动避让屏幕边界与选区）生成紧凑的二维码识别结果条。
+    pub fn qr_bar_layout(&self) -> Option<QrBarLayout> {
+        if self.drag != DragMode::Idle
+            || self.color_picker.is_some()
+            || self.toolbar_menu != ToolbarMenu::None
+            || self.style_popover != StylePopover::None
+        {
+            return None;
+        }
+        let qr = self.current_qr()?;
+        let sel = self.selection?;
+        let toolbar = self.toolbar_layout()?;
+        let monitor =
+            self.monitor_for(PhysicalPoint::new(toolbar.bar_rect.x, toolbar.bar_rect.y))?;
+        let mb = monitor.bounds;
+        let scale = monitor.scale_factor().clamp(1.0, 3.0);
+
+        let bar_h = (36.0 * scale).round() as i32;
+        let pad_x = (10.0 * scale).round() as i32;
+        let gap = (6.0 * scale).round() as i32;
+        let btn_h = (24.0 * scale).round() as i32;
+        let icon_w = (20.0 * scale).round() as i32;
+
+        let copy_label = if self.qr_copied {
+            "已复制"
+        } else {
+            "复制"
+        };
+        let copy_w = (measure_text_width(copy_label, TextStyle::UiCaption, scale).ceil() as i32
+            + (16.0 * scale).round() as i32)
+            .max((50.0 * scale).round() as i32);
+        let open_w = qr.is_url.then(|| {
+            (measure_text_width("打开链接", TextStyle::UiCaption, scale).ceil() as i32
+                + (16.0 * scale).round() as i32)
+                .max((68.0 * scale).round() as i32)
+        });
+        let dismiss_w = btn_h;
+
+        let multi = self.qr_results.len() > 1;
+        let pager_btn_w = (20.0 * scale).round() as i32;
+        let pager_gap = (2.0 * scale).round() as i32;
+        let count_w = if multi {
+            let count_txt = format!("{}/{}", self.qr_index + 1, self.qr_results.len());
+            (measure_text_width(&count_txt, TextStyle::UiCaption, scale).ceil() as i32
+                + (6.0 * scale).round() as i32)
+                .max((26.0 * scale).round() as i32)
+        } else {
+            0
+        };
+        let pager_total = if multi {
+            pager_btn_w * 2 + count_w + pager_gap * 2
+        } else {
+            0
+        };
+
+        let fixed_w = pad_x * 2
+            + icon_w
+            + gap
+            + if multi { pager_total + gap } else { 0 }
+            + copy_w
+            + gap
+            + open_w.map_or(0, |w| w + gap)
+            + dismiss_w;
+
+        let max_bar_w = (mb.width as i32 - 16).max(240);
+        let max_text_w = (max_bar_w - fixed_w - gap)
+            .min((280.0 * scale).round() as i32)
+            .max((96.0 * scale).round() as i32);
+        let min_text_w = (120.0 * scale).round() as i32;
+
+        let sanitized = qr.text.replace(['\r', '\n', '\t'], " ");
+        let raw_text_w =
+            measure_text_width(&sanitized, TextStyle::UiRegular, scale).ceil() as i32 + 4;
+        let text_w = raw_text_w.clamp(min_text_w.min(max_text_w), max_text_w);
+        let bar_w = (fixed_w + text_w + gap).min(max_bar_w);
+
+        let gap_y = (6.0 * scale).round() as i32;
+        let style_rect = self.style_bar_layout().map(|s| s.bar_rect);
+        let stack_bottom = style_rect.map_or(toolbar.bar_rect.bottom(), |s| {
+            s.bottom().max(toolbar.bar_rect.bottom())
+        });
+        let stack_top = style_rect.map_or(toolbar.bar_rect.y, |s| s.y.min(toolbar.bar_rect.y));
+
+        let bar_x = (toolbar.bar_rect.right() - bar_w)
+            .clamp(mb.x + 8, (mb.right() - bar_w - 8).max(mb.x + 8));
+
+        let fits_y = |y: i32| y >= mb.y + 8 && y + bar_h + 8 <= mb.bottom();
+        let overlaps_bars = |cand: PhysicalRect| {
+            cand.intersect(&toolbar.bar_rect).is_some()
+                || style_rect.is_some_and(|s| cand.intersect(&s).is_some())
+        };
+        let make_cand = |y: i32| PhysicalRect::new(bar_x, y, bar_w as u32, bar_h as u32);
+
+        let candidates = [
+            stack_bottom + gap_y,
+            stack_top - gap_y - bar_h,
+            sel.y - gap_y - bar_h,
+            sel.bottom() + gap_y,
+        ];
+        let bar_y = candidates
+            .into_iter()
+            .find(|&y| {
+                let c = make_cand(y);
+                fits_y(y) && c.intersect(&sel).is_none() && !overlaps_bars(c)
+            })
+            .or_else(|| {
+                candidates
+                    .into_iter()
+                    .find(|&y| fits_y(y) && !overlaps_bars(make_cand(y)))
+            })
+            .unwrap_or_else(|| {
+                (stack_bottom + gap_y).clamp(mb.y + 8, (mb.bottom() - bar_h - 8).max(mb.y + 8))
+            });
+
+        let bar_rect = PhysicalRect::new(bar_x, bar_y, bar_w as u32, bar_h as u32);
+        let cy = bar_y + bar_h / 2;
+        let btn_y = bar_y + (bar_h - btn_h) / 2;
+
+        let mut cx = bar_x + pad_x;
+        let icon_cx = cx + icon_w / 2;
+        let icon_cy = cy;
+        cx += icon_w + gap;
+
+        let text_rect = PhysicalRect::new(cx, bar_y, text_w as u32, bar_h as u32);
+        cx += text_w + gap;
+
+        let (prev_rect, count_rect, next_rect) = if multi {
+            let pr = PhysicalRect::new(cx, btn_y, pager_btn_w as u32, btn_h as u32);
+            cx += pager_btn_w + (2.0 * scale).round() as i32;
+            let cr = PhysicalRect::new(cx, bar_y, count_w as u32, bar_h as u32);
+            cx += count_w + (2.0 * scale).round() as i32;
+            let nr = PhysicalRect::new(cx, btn_y, pager_btn_w as u32, btn_h as u32);
+            cx += pager_btn_w + gap;
+            (Some(pr), Some(cr), Some(nr))
+        } else {
+            (None, None, None)
+        };
+
+        let copy_rect = PhysicalRect::new(cx, btn_y, copy_w as u32, btn_h as u32);
+        cx += copy_w + gap;
+
+        let open_rect = open_w.map(|w| {
+            let r = PhysicalRect::new(cx, btn_y, w as u32, btn_h as u32);
+            cx += w + gap;
+            r
+        });
+
+        let dismiss_x = (bar_rect.right() - pad_x - dismiss_w).max(cx);
+        let dismiss_rect = PhysicalRect::new(dismiss_x, btn_y, dismiss_w as u32, btn_h as u32);
+
+        Some(QrBarLayout {
+            bar_rect,
+            icon_cx,
+            icon_cy,
+            text_rect,
+            prev_rect,
+            count_rect,
+            next_rect,
+            copy_rect,
+            open_rect,
+            dismiss_rect,
+        })
+    }
+
+    /// 命中检测二维码结果条上的交互按钮。
+    pub fn hit_qr_bar(&self, pt: PhysicalPoint) -> Option<QrBarAction> {
+        let layout = self.qr_bar_layout()?;
+        if layout.dismiss_rect.contains(pt) {
+            return Some(QrBarAction::Dismiss);
+        }
+        if layout.open_rect.is_some_and(|r| r.contains(pt)) {
+            return Some(QrBarAction::OpenUrl);
+        }
+        if layout.copy_rect.contains(pt) {
+            return Some(QrBarAction::Copy);
+        }
+        if layout.prev_rect.is_some_and(|r| r.contains(pt)) {
+            return Some(QrBarAction::Prev);
+        }
+        if layout.next_rect.is_some_and(|r| r.contains(pt)) {
+            return Some(QrBarAction::Next);
+        }
+        None
+    }
+
+    /// 判断光标是否位于二维码结果条范围内（用于阻断穿透到选区拖拽）。
+    pub fn point_in_qr_bar(&self, pt: PhysicalPoint) -> bool {
+        self.qr_bar_layout()
+            .is_some_and(|layout| layout.bar_rect.contains(pt))
     }
 }

@@ -24,17 +24,17 @@ use crate::canvas::{
 };
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
-    CaptureSession, ColorFormat, DragMode, PopupLayout, ShapeHit, StylePopover, StyleWidget,
-    ToolbarAction, ToolbarMenu,
+    CaptureSession, ColorFormat, DragMode, PopupLayout, QrBarAction, ShapeHit, StylePopover,
+    StyleWidget, ToolbarAction, ToolbarMenu,
 };
 use crate::text::TextRun;
 
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
 use self::overlays::{
-    collect_region_frame_bounds, collect_ruler_bounds, compute_shortcut_guide_layout,
-    draw_magnifier, draw_pixel_ruler, draw_region_frame, draw_shortcut_guide,
-    draw_shortcut_guide_with_layout, magnifier_panel_rect,
+    collect_qr_bar_bounds, collect_region_frame_bounds, collect_ruler_bounds,
+    compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler, draw_qr_bar,
+    draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout, magnifier_panel_rect,
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_polyline_handle_bounds, collect_style_bar_bounds,
@@ -95,7 +95,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 9;
+const LAYER_COUNT: usize = 10;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -105,6 +105,7 @@ const LAYER_RULER: usize = 5;
 const LAYER_GUIDE: usize = 6;
 const LAYER_MAGNIFIER: usize = 7;
 const LAYER_COLOR_PICKER: usize = 8;
+const LAYER_QR_BAR: usize = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -199,6 +200,15 @@ enum LayerKey {
         select_all_pending: bool,
         hovered: Option<PickerHit>,
     },
+    QrBar {
+        bar_rect: PhysicalRect,
+        text: String,
+        is_url: bool,
+        qr_index: usize,
+        qr_total: usize,
+        copied: bool,
+        hovered: Option<QrBarAction>,
+    },
 }
 
 /// 单块显示器的跨帧增量渲染状态：记录上一帧高光区域与各叠加层的外包矩形和内容指纹，
@@ -282,6 +292,10 @@ pub fn render_monitor(
 
     if let Some(picker) = &session.color_picker {
         draw_color_picker(&mut surface, picker, mb, &mut texts);
+    }
+
+    if let Some(qr_layout) = session.qr_bar_layout() {
+        draw_qr_bar(&mut surface, session, &qr_layout, mb, scale, &mut texts);
     }
 
     texts
@@ -579,6 +593,25 @@ pub fn render_monitor_incremental(
         }
     }
 
+    // 9: 选区二维码识别结果悬浮条
+    let qr_layout = session.qr_bar_layout();
+    if let Some(ref ql) = qr_layout {
+        if ql.bar_rect.intersect(&mb).is_some() {
+            if let Some(qr) = session.current_qr() {
+                curr_keys[LAYER_QR_BAR] = LayerKey::QrBar {
+                    bar_rect: ql.bar_rect,
+                    text: qr.text.clone(),
+                    is_url: qr.is_url,
+                    qr_index: session.qr_index,
+                    qr_total: session.qr_results.len(),
+                    copied: session.qr_copied,
+                    hovered: session.hovered_qr,
+                };
+                collect_qr_bar_bounds(ql, mb, scale, mon_local, &mut curr_rects[LAYER_QR_BAR]);
+            }
+        }
+    }
+
     // 首帧未初始化时执行一次全屏渲染并保存状态。
     if !state.initialized {
         let texts = render_monitor(session, monitor, cache, dst_bgra);
@@ -730,6 +763,11 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_COLOR_PICKER] {
         if let Some(picker) = &session.color_picker {
             draw_color_picker(&mut surface, picker, mb, &mut texts);
+        }
+    }
+    if redraw[LAYER_QR_BAR] {
+        if let Some(ref ql) = qr_layout {
+            draw_qr_bar(&mut surface, session, ql, mb, scale, &mut texts);
         }
     }
 
@@ -1268,6 +1306,42 @@ mod tests {
         session.confirm_color_picker();
         assert_step(
             "color-picker-confirmed-closed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
+        // 5.8 二维码结果悬浮条展示、切换、复制反馈与关闭增量渲染校验
+        session.set_qr_results(vec![
+            rustpin_ocr::QrDetection {
+                text: "https://github.com/just4pepsi/RustPin".into(),
+                is_url: true,
+            },
+            rustpin_ocr::QrDetection {
+                text: "RustPin 二维码纯文本内容".into(),
+                is_url: false,
+            },
+        ]);
+        assert_step(
+            "qr-bar-shown",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.step_qr(1);
+        session.qr_copied = true;
+        assert_step(
+            "qr-bar-next-copied",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.clear_qr();
+        assert_step(
+            "qr-bar-dismissed",
             &session,
             &mut inc_buf,
             &mut ref_buf,

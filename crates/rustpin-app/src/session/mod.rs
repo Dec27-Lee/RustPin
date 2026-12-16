@@ -329,6 +329,29 @@ pub enum PopupLayout {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrBarAction {
+    Copy,
+    OpenUrl,
+    Prev,
+    Next,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrBarLayout {
+    pub bar_rect: PhysicalRect,
+    pub icon_cx: i32,
+    pub icon_cy: i32,
+    pub text_rect: PhysicalRect,
+    pub prev_rect: Option<PhysicalRect>,
+    pub count_rect: Option<PhysicalRect>,
+    pub next_rect: Option<PhysicalRect>,
+    pub copy_rect: PhysicalRect,
+    pub open_rect: Option<PhysicalRect>,
+    pub dismiss_rect: PhysicalRect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureOutcome {
     CopyImage(PhysicalRect),
@@ -365,6 +388,10 @@ pub struct CaptureSession {
     pub hovered_style: Option<StyleWidget>,
     pub style_popover: StylePopover,
     pub color_picker: Option<ColorPickerState>,
+    pub qr_results: Vec<rustpin_ocr::QrDetection>,
+    pub qr_index: usize,
+    pub qr_copied: bool,
+    pub hovered_qr: Option<QrBarAction>,
     pub shift_down: bool,
     polyline_drag_origin: Vec<PhysicalPoint>,
     pub canvas: AnnotationCanvas,
@@ -399,6 +426,10 @@ impl CaptureSession {
             hovered_style: None,
             style_popover: StylePopover::None,
             color_picker: None,
+            qr_results: Vec::new(),
+            qr_index: 0,
+            qr_copied: false,
+            hovered_qr: None,
             shift_down: false,
             polyline_drag_origin: Vec::new(),
             canvas: AnnotationCanvas::default(),
@@ -653,8 +684,41 @@ impl CaptureSession {
         self.hovered_snap = None;
         self.drag = DragMode::Idle;
         self.style_popover = StylePopover::None;
+        self.clear_qr();
         self.hovered_action = self.hit_toolbar(self.cursor);
         Some(clamped)
+    }
+
+    /// 清空当前选区的二维码识别结果条。
+    pub fn clear_qr(&mut self) {
+        self.qr_results.clear();
+        self.qr_index = 0;
+        self.qr_copied = false;
+        self.hovered_qr = None;
+    }
+
+    /// 写入后台线程解码得到的二维码结果并刷新悬浮态。
+    pub fn set_qr_results(&mut self, results: Vec<rustpin_ocr::QrDetection>) {
+        self.qr_results = results;
+        self.qr_index = 0;
+        self.qr_copied = false;
+        self.hovered_qr = self.hit_qr_bar(self.cursor);
+    }
+
+    /// 返回当前展示的二维码识别项。
+    pub fn current_qr(&self) -> Option<&rustpin_ocr::QrDetection> {
+        self.qr_results.get(self.qr_index)
+    }
+
+    /// 在多枚二维码之间循环切换。
+    pub fn step_qr(&mut self, delta: isize) {
+        let len = self.qr_results.len();
+        if len <= 1 {
+            return;
+        }
+        let next = (self.qr_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.qr_index = next;
+        self.qr_copied = false;
     }
 
     /// 立即按上次选区执行一次快速复制截图。
@@ -887,6 +951,7 @@ impl CaptureSession {
                 | DragMode::ColorPickerHue
                 | DragMode::ColorPickerAlpha
         ) && self.hovered_action.is_none()
+            && self.hovered_qr.is_none()
             && self.toolbar_menu == ToolbarMenu::None
             && self.canvas.active_tool.is_none()
     }
@@ -1089,6 +1154,7 @@ impl CaptureSession {
         match self.hit_test(pt) {
             HitTarget::Handle(handle) => {
                 if let Some(origin) = self.selection {
+                    self.clear_qr();
                     self.drag = DragMode::Resizing { handle, origin };
                 }
             }
@@ -1108,6 +1174,7 @@ impl CaptureSession {
                     self.drag = DragMode::Drawing { anchor: pt };
                 } else if self.pin_image_bounds.is_none() {
                     if let Some(origin) = self.selection {
+                        self.clear_qr();
                         self.drag = DragMode::Moving { origin, grab: pt };
                     }
                 }
@@ -1122,6 +1189,7 @@ impl CaptureSession {
                 } else {
                     None
                 };
+                self.clear_qr();
                 self.selection = None;
                 self.hovered_snap = snap_candidate;
                 self.drag = DragMode::Creating {
@@ -1149,9 +1217,11 @@ impl CaptureSession {
                     self.hovered_snap = self.find_snap_rect(pt);
                     self.hovered_action = None;
                     self.hovered_style = None;
+                    self.hovered_qr = None;
                 } else {
                     self.hovered_snap = None;
                     self.hovered_action = self.hit_toolbar(pt);
+                    self.hovered_qr = self.hit_qr_bar(pt);
                     self.update_style_hover(pt);
                     if self.canvas.is_drawing_polyline() {
                         let clamp = self.selection.unwrap_or(bounds);
@@ -1394,6 +1464,7 @@ impl CaptureSession {
             Some(CaptureOutcome::Cancelled)
         } else if self.selection.is_some() {
             self.selection = None;
+            self.clear_qr();
             self.canvas.clear();
             self.drag = DragMode::Idle;
             self.hovered_action = None;
@@ -1424,6 +1495,7 @@ impl CaptureSession {
             return;
         }
         if let Some(sel) = self.selection {
+            self.clear_qr();
             self.selection = Some(sel.translated(dx, dy).clamp_within(&self.desktop_bounds()));
         }
     }
@@ -1440,6 +1512,7 @@ impl CaptureSession {
         let max_h = (bounds.bottom() - sel.y).max(MIN_SELECTION_PX as i32);
         let new_w = (sel.width as i32 + dw).clamp(MIN_SELECTION_PX as i32, max_w) as u32;
         let new_h = (sel.height as i32 + dh).clamp(MIN_SELECTION_PX as i32, max_h) as u32;
+        self.clear_qr();
         self.selection = Some(PhysicalRect::new(sel.x, sel.y, new_w, new_h));
     }
 
@@ -1447,6 +1520,7 @@ impl CaptureSession {
         if self.pin_image_bounds.is_some() {
             return;
         }
+        self.clear_qr();
         self.selection = Some(self.desktop_bounds());
         self.drag = DragMode::Idle;
     }
@@ -1950,5 +2024,63 @@ mod tests {
         // 验证导出偏好包含自定义色块
         let prefs = s.export_annotation_prefs();
         assert_eq!(prefs.palette[1], expected_final);
+    }
+
+    #[test]
+    fn qr_bar_layout_hit_testing_and_clearing() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(120, 100, 420, 300));
+        assert!(s.qr_bar_layout().is_none());
+
+        s.set_qr_results(vec![
+            rustpin_ocr::QrDetection {
+                text: "https://example.com/qr".into(),
+                is_url: true,
+            },
+            rustpin_ocr::QrDetection {
+                text: "纯文本二维码".into(),
+                is_url: false,
+            },
+        ]);
+
+        let layout = s.qr_bar_layout().expect("qr bar should be laid out");
+        let toolbar = s.toolbar_layout().expect("toolbar layout");
+        assert!(layout.bar_rect.intersect(&toolbar.bar_rect).is_none());
+        assert!(layout.open_rect.is_some());
+        assert!(layout.prev_rect.is_some());
+        assert!(layout.next_rect.is_some());
+
+        let center = |r: PhysicalRect| {
+            PhysicalPoint::new(r.x + r.width as i32 / 2, r.y + r.height as i32 / 2)
+        };
+        assert_eq!(
+            s.hit_qr_bar(center(layout.copy_rect)),
+            Some(QrBarAction::Copy)
+        );
+        assert_eq!(
+            s.hit_qr_bar(center(layout.open_rect.unwrap())),
+            Some(QrBarAction::OpenUrl)
+        );
+        assert_eq!(
+            s.hit_qr_bar(center(layout.next_rect.unwrap())),
+            Some(QrBarAction::Next)
+        );
+        assert_eq!(
+            s.hit_qr_bar(center(layout.dismiss_rect)),
+            Some(QrBarAction::Dismiss)
+        );
+
+        // 切换到纯文本结果后不再显示「打开链接」按钮
+        s.qr_copied = true;
+        s.step_qr(1);
+        assert_eq!(s.qr_index, 1);
+        assert!(!s.qr_copied);
+        let layout2 = s.qr_bar_layout().expect("qr bar after step");
+        assert!(layout2.open_rect.is_none());
+
+        // 移动选区时清空旧二维码结果
+        s.nudge(4, 0);
+        assert!(s.qr_results.is_empty());
+        assert!(s.qr_bar_layout().is_none());
     }
 }

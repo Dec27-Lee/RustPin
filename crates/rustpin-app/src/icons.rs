@@ -1410,6 +1410,24 @@ fn decode_and_scale_app_icon(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
     Some(dst)
 }
 
+/// 二维码识别图标（三个标准定位框 + 右下数据模块，单次 SDF 抗锯齿光栅化）。
+pub(crate) fn draw_qr_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs = stroke_half(box_px, SW_DETAIL);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let mut d = f32::INFINITY;
+        for &(fx, fy) in &[(7.2f32, 7.2f32), (16.8, 7.2), (7.2, 16.8)] {
+            let c = Vec2::new(fx, fy);
+            d = d.min(sd_rounded_box(p, c, 3.0, 3.0, 0.7).abs() - hs);
+            d = d.min(sd_rounded_box(p, c, 0.95, 0.95, 0.2));
+        }
+        // 右下数据模块
+        for &(mx, my) in &[(14.4f32, 14.4f32), (18.6, 14.4), (18.6, 18.6), (14.4, 18.6)] {
+            d = d.min(sd_rounded_box(p, Vec2::new(mx, my), 1.15, 1.15, 0.25));
+        }
+        d
+    });
+}
+
 /// 实心抗锯齿三角形（供二级样式条实心箭头/锥形箭头预览使用）。
 pub(crate) fn fill_triangle_aa(
     surface: &mut Surface<'_>,
@@ -1635,6 +1653,7 @@ mod tests {
             ("app_icon", |s| {
                 draw_app_icon(s, PhysicalRect::new(13, 13, 22, 22))
             }),
+            ("qr", |s| draw_qr_icon(s, 24.0, 24.0, 22.0, ACCENT)),
         ];
 
         for (name, draw_fn) in draw_fns {

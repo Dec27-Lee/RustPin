@@ -2,6 +2,7 @@ pub mod ai_ocr;
 pub mod local_ocr;
 pub mod mmmojo_ocr;
 pub mod pp_ocr;
+pub mod qr;
 pub mod translate;
 pub mod windows_native;
 
@@ -11,6 +12,7 @@ use thiserror::Error;
 pub use ai_ocr::{AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 pub use local_ocr::{detect_local_ocr_paths, DetectedLocalOcr, LocalOcrConfig, LocalOcrEngine};
 pub use pp_ocr::{PpOcrConfig, PpOcrEngine};
+pub use qr::{decode_qr_bgra, is_safe_http_url, QrDetection};
 pub use translate::{
     auto_target_lang, ocr_and_translate, AiTranslator, AiTranslatorConfig, FreeWebTranslator,
     TranslateError, TranslateLine, TranslateRequest, TranslateResult, Translator, TranslatorKind,

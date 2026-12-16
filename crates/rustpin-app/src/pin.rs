@@ -15,7 +15,8 @@ use std::sync::Once;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::{
-    read_clipboard_content, save_png_with_dialog, write_image_to_clipboard, ClipboardContent,
+    read_clipboard_content, save_png_with_dialog, write_image_to_clipboard,
+    write_text_to_clipboard, ClipboardContent,
 };
 use tracing::{error, info};
 use windows::core::{w, PCWSTR};
@@ -55,6 +56,7 @@ const THUMBNAIL_MAX_PX: i32 = 84;
 const CMD_PIN_COPY: u32 = 2001;
 const CMD_PIN_SAVE: u32 = 2002;
 const CMD_PIN_OCR: u32 = 2003;
+const CMD_PIN_QR: u32 = 2016;
 const CMD_PIN_ANNOTATE: u32 = 2015;
 const CMD_PIN_ROTATE_CW: u32 = 2004;
 const CMD_PIN_ROTATE_CCW: u32 = 2005;
@@ -560,6 +562,7 @@ unsafe extern "system" fn pin_wnd_proc(
                 x if x == b'C' as u16 && ctrl => copy_pin(state),
                 x if x == b'S' as u16 && ctrl => save_pin(hwnd, state),
                 x if x == b'T' as u16 && !ctrl => ocr_pin(state),
+                x if x == b'Q' as u16 && !ctrl => scan_pin_qr(state),
                 x if x == b'E' as u16 && !ctrl => request_annotate_pin(hwnd, state),
                 x if x == b'R' as u16 && shift => rotate_pin_ccw(hwnd, state),
                 x if x == b'R' as u16 => rotate_pin_cw(hwnd, state),
@@ -636,6 +639,7 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
         CMD_PIN_OCR as usize,
         w!("识别文字 / 翻译 (T)"),
     );
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_QR as usize, w!("识别二维码 (Q)"));
     let _ = AppendMenuW(
         menu,
         MF_STRING,
@@ -714,6 +718,7 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
         CMD_PIN_COPY => copy_pin(state),
         CMD_PIN_SAVE => save_pin(hwnd, state),
         CMD_PIN_OCR => ocr_pin(state),
+        CMD_PIN_QR => scan_pin_qr(state),
         CMD_PIN_ANNOTATE => request_annotate_pin(hwnd, state),
         CMD_PIN_ROTATE_CW => rotate_pin_cw(hwnd, state),
         CMD_PIN_ROTATE_CCW => rotate_pin_ccw(hwnd, state),
@@ -742,6 +747,44 @@ fn ocr_pin(state: &PinState) {
         Ok(()) => info!("opened OCR window from pinned image"),
         Err(err) => error!("failed to open OCR window for pin: {err}"),
     }
+}
+
+fn scan_pin_qr(state: &PinState) {
+    let results =
+        rustpin_ocr::decode_qr_bgra(&state.frame.bgra, state.frame.width(), state.frame.height());
+    if results.is_empty() {
+        crate::toast::show_pill_toast("未检测到二维码".into());
+        return;
+    }
+    let copied = if results.len() == 1 {
+        results[0].text.clone()
+    } else {
+        results
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if let Err(err) = write_text_to_clipboard(&copied) {
+        error!("failed to copy pin QR text: {err}");
+        crate::toast::show_pill_toast("复制二维码内容失败".into());
+        return;
+    }
+    let preview: String = copied
+        .replace(['\r', '\n', '\t'], " ")
+        .chars()
+        .take(48)
+        .collect();
+    let title = if results.len() == 1 {
+        "已识别并复制二维码".to_string()
+    } else {
+        format!("已识别 {} 个二维码并复制", results.len())
+    };
+    crate::toast::show_toast(title, preview, None);
+    info!(
+        count = results.len(),
+        "decoded QR code(s) from pinned image"
+    );
 }
 
 unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {

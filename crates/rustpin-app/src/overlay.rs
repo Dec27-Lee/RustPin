@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, Once};
 
 use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
-    collect_window_elements, read_clipboard_content, ClipboardContent, SnapWindow,
+    collect_window_elements, read_clipboard_content, write_text_to_clipboard, ClipboardContent,
+    SnapWindow,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -42,13 +43,14 @@ use crate::config::AnnotationPrefs;
 
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
-    CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle, ShapeHit,
-    StyleAction, StylePopover, StyleWidget, ToolbarMenu,
+    CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction, ResizeHandle,
+    ShapeHit, StyleAction, StylePopover, StyleWidget, ToolbarMenu,
 };
 use crate::text::FontSet;
 
 pub const WM_CAPTURE_DONE: u32 = WM_USER + 201;
 const WM_SNAP_READY: u32 = WM_USER + 202;
+const WM_QR_READY: u32 = WM_USER + 207;
 const HOTKEY_ESC_OVERLAY: i32 = 0x5100;
 
 const OVERLAY_CLASS: PCWSTR = w!("RustPin.OverlayWindow");
@@ -114,6 +116,8 @@ impl Drop for BackBuffer {
     }
 }
 
+type PendingQrResult = Arc<Mutex<Option<(u64, Vec<rustpin_ocr::QrDetection>)>>>;
+
 struct SharedState {
     controller: HWND,
     session: CaptureSession,
@@ -125,6 +129,8 @@ struct SharedState {
     outcome: Option<CaptureOutcome>,
     snap_cancel: Arc<AtomicBool>,
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
+    qr_epoch: u64,
+    pending_qr: PendingQrResult,
 }
 
 pub struct PinViewport {
@@ -241,6 +247,46 @@ impl SharedState {
         ));
         self.invalidate_all();
     }
+
+    /// 选区定型后异步裁剪选区像素并在后台线程扫描二维码，旧请求通过 `qr_epoch` 自动丢弃。
+    fn schedule_qr_scan(&mut self) {
+        self.qr_epoch = self.qr_epoch.wrapping_add(1);
+        self.session.clear_qr();
+        if self.pin_viewport.is_some() || self.windows.is_empty() {
+            return;
+        }
+        let Some(sel) = self.session.selection else {
+            return;
+        };
+        if sel.width < 24 || sel.height < 24 {
+            return;
+        }
+        let Some(cropped) = self.session.snapshot.crop_global(sel) else {
+            return;
+        };
+        let epoch = self.qr_epoch;
+        let pending = Arc::clone(&self.pending_qr);
+        let cancel = Arc::clone(&self.snap_cancel);
+        let notify_raw = self.windows[0].0 as isize;
+        std::thread::spawn(move || {
+            let results =
+                rustpin_ocr::decode_qr_bgra(&cropped.bgra, cropped.width(), cropped.height());
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some((epoch, results));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(notify_raw as *mut _),
+                    WM_QR_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
 }
 
 struct WindowCtx {
@@ -348,6 +394,8 @@ impl ActiveOverlay {
             outcome: None,
             snap_cancel: Arc::clone(&snap_cancel),
             pending_elements: Arc::clone(&pending_elements),
+            qr_epoch: 0,
+            pending_qr: Arc::new(Mutex::new(None)),
         }));
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
@@ -452,6 +500,10 @@ impl ActiveOverlay {
             }
         }
 
+        if shared.borrow().session.selection.is_some() && shared.borrow().pin_viewport.is_none() {
+            shared.borrow_mut().schedule_qr_scan();
+        }
+
         Ok(Self {
             inner: Some(OverlayInner { shared, ctxs }),
         })
@@ -542,6 +594,17 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(elements) = elements {
                 state.session.attach_snap_elements(elements);
                 state.invalidate_all();
+            }
+            LRESULT(0)
+        }
+        WM_QR_READY => {
+            let mut state = ctx.shared.borrow_mut();
+            let ready = state.pending_qr.lock().ok().and_then(|mut g| g.take());
+            if let Some((epoch, results)) = ready {
+                if epoch == state.qr_epoch && state.session.selection.is_some() {
+                    state.session.set_qr_results(results);
+                    state.invalidate_all();
+                }
             }
             LRESULT(0)
         }
@@ -647,8 +710,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
             } else if shared.session.hit_toolbar(gp).is_some()
                 || shared.session.hit_style_bar(gp).is_some()
+                || shared.session.hit_qr_bar(gp).is_some()
             {
                 IDC_HAND
+            } else if shared.session.point_in_qr_bar(gp) {
+                IDC_ARROW
             } else if let Some(hit) = shared.session.hit_active_shape(gp) {
                 match hit {
                     ShapeHit::CornerRadius => IDC_HAND,
@@ -720,6 +786,36 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if let Some(action) = shared.session.hit_qr_bar(pt) {
+                match action {
+                    QrBarAction::Copy => {
+                        if let Some(qr) = shared.session.current_qr() {
+                            if write_text_to_clipboard(&qr.text).is_ok() {
+                                shared.session.qr_copied = true;
+                            }
+                        }
+                    }
+                    QrBarAction::OpenUrl => {
+                        if let Some(qr) = shared.session.current_qr() {
+                            if qr.is_url && rustpin_ocr::is_safe_http_url(&qr.text) {
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg(&qr.text)
+                                    .spawn();
+                                shared.finish(CaptureOutcome::Cancelled);
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                    QrBarAction::Prev => shared.session.step_qr(-1),
+                    QrBarAction::Next => shared.session.step_qr(1),
+                    QrBarAction::Dismiss => shared.session.clear_qr(),
+                }
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
+            if shared.session.point_in_qr_bar(pt) {
+                return LRESULT(0);
+            }
             SetCapture(hwnd);
             let _ = SetFocus(hwnd);
             shared.session.on_left_down(pt);
@@ -742,8 +838,15 @@ unsafe extern "system" fn overlay_wnd_proc(
             let pt = lparam_to_global(ctx, lparam);
             let _ = ReleaseCapture();
             let mut shared = ctx.shared.borrow_mut();
+            let prev_drag = shared.session.drag;
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
             shared.session.on_left_up(pt);
+            if matches!(
+                prev_drag,
+                DragMode::Creating { .. } | DragMode::Moving { .. } | DragMode::Resizing { .. }
+            ) {
+                shared.schedule_qr_scan();
+            }
             shared.invalidate_all();
             LRESULT(0)
         }
@@ -1104,6 +1207,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
         x if x == b'A' as u16 && ctrl_down => {
             shared.session.select_all();
+            shared.schedule_qr_scan();
             shared.invalidate_all();
         }
         x if x == b'R' as u16 && !ctrl_down => {
@@ -1112,6 +1216,7 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                     shared.finish(outcome);
                 }
             } else if shared.session.restore_last_selection().is_some() {
+                shared.schedule_qr_scan();
                 shared.invalidate_all();
             }
         }
@@ -1155,6 +1260,7 @@ fn adjust_selection_by_key(shared: &mut SharedState, dx: i32, dy: i32, fast: boo
         } else {
             shared.session.nudge(dx * step, dy * step);
         }
+        shared.schedule_qr_scan();
         shared.invalidate_all();
     } else {
         nudge_cursor(shared, dx * step, dy * step);
@@ -1209,6 +1315,8 @@ mod tests {
             outcome: None,
             snap_cancel: Arc::new(AtomicBool::new(false)),
             pending_elements: Arc::new(Mutex::new(None)),
+            qr_epoch: 0,
+            pending_qr: Arc::new(Mutex::new(None)),
         };
 
         let start = state.session.cursor;

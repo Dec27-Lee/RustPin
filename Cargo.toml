@@ -23,6 +23,7 @@ rustpin-ocr = { path = "crates/rustpin-ocr" }
 rustpin-stitch = { path = "crates/rustpin-stitch" }
 rustpin-recorder = { path = "crates/rustpin-recorder" }
 png = "0.18"
+rqrr = { version = "0.9", default-features = false }
 thiserror = "2"
 tracing = { version = "0.1", features = ["release_max_level_warn"] }
 windows = "0.58"
