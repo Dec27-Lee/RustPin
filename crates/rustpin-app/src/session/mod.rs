@@ -181,6 +181,7 @@ pub enum ToolbarMenu {
     None,
     ArrowGroup,
     TextGroup,
+    Qr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,11 @@ pub enum ToolbarAction {
     LongScreenshot,
     RecordScreen,
     Translate,
+    QrCode,
+    QrCopy,
+    QrOpenUrl,
+    QrPrev,
+    QrNext,
     Pin,
     Save,
     Copy,
@@ -237,6 +243,8 @@ impl ToolbarAction {
             Self::LongScreenshot => ("长截图", &["L"]),
             Self::RecordScreen => ("录屏", &["G"]),
             Self::Translate => ("翻译", &["T"]),
+            Self::QrCode => ("识别到二维码", &[]),
+            Self::QrCopy | Self::QrOpenUrl | Self::QrPrev | Self::QrNext => ("", &[]),
             Self::Pin => ("贴图", &["F2"]),
             Self::Save => ("保存", &["Ctrl", "S"]),
             Self::Cancel => ("取消", &["Esc"]),
@@ -254,6 +262,7 @@ pub struct ToolbarButton {
 pub struct ToolbarLayout {
     pub bar_rect: PhysicalRect,
     pub buttons: [ToolbarButton; 15],
+    pub qr_button: Option<PhysicalRect>,
     pub arrow_chevron_rect: PhysicalRect,
     pub text_chevron_rect: PhysicalRect,
     pub dividers: [i32; 2],
@@ -364,27 +373,18 @@ pub enum PopupLayout {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QrBarAction {
-    Copy,
-    OpenUrl,
-    Prev,
-    Next,
-    Dismiss,
-}
-
+/// 工具栏二维码图标点击后弹出的紧凑悬浮卡片布局。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QrBarLayout {
-    pub bar_rect: PhysicalRect,
-    pub icon_cx: i32,
-    pub icon_cy: i32,
-    pub text_rect: PhysicalRect,
+pub struct QrMenuLayout {
+    pub rect: PhysicalRect,
+    pub header_rect: Option<PhysicalRect>,
     pub prev_rect: Option<PhysicalRect>,
     pub count_rect: Option<PhysicalRect>,
     pub next_rect: Option<PhysicalRect>,
+    pub preview_box: PhysicalRect,
+    pub preview_text: PhysicalRect,
     pub copy_rect: PhysicalRect,
     pub open_rect: Option<PhysicalRect>,
-    pub dismiss_rect: PhysicalRect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,7 +428,6 @@ pub struct CaptureSession {
     pub qr_results: Vec<rustpin_ocr::QrDetection>,
     pub qr_index: usize,
     pub qr_copied: bool,
-    pub hovered_qr: Option<QrBarAction>,
     pub shift_down: bool,
     polyline_drag_origin: Vec<PhysicalPoint>,
     polyline_drag_controls: Vec<Option<PhysicalPoint>>,
@@ -480,7 +479,6 @@ impl CaptureSession {
             qr_results: Vec::new(),
             qr_index: 0,
             qr_copied: false,
-            hovered_qr: None,
             shift_down: false,
             polyline_drag_origin: Vec::new(),
             polyline_drag_controls: Vec::new(),
@@ -741,20 +739,25 @@ impl CaptureSession {
         Some(clamped)
     }
 
-    /// 清空当前选区的二维码识别结果条。
+    /// 清空当前选区的二维码识别结果并自动收起二维码菜单。
     pub fn clear_qr(&mut self) {
         self.qr_results.clear();
         self.qr_index = 0;
         self.qr_copied = false;
-        self.hovered_qr = None;
+        if self.toolbar_menu == ToolbarMenu::Qr {
+            self.toolbar_menu = ToolbarMenu::None;
+        }
     }
 
-    /// 写入后台线程解码得到的二维码结果并刷新悬浮态。
+    /// 写入后台线程解码得到的二维码结果并刷新工具栏悬浮态。
     pub fn set_qr_results(&mut self, results: Vec<rustpin_ocr::QrDetection>) {
         self.qr_results = results;
         self.qr_index = 0;
         self.qr_copied = false;
-        self.hovered_qr = self.hit_qr_bar(self.cursor);
+        if self.qr_results.is_empty() && self.toolbar_menu == ToolbarMenu::Qr {
+            self.toolbar_menu = ToolbarMenu::None;
+        }
+        self.hovered_action = self.hit_toolbar(self.cursor);
     }
 
     /// 返回当前展示的二维码识别项。
@@ -837,7 +840,6 @@ impl CaptureSession {
         self.color_picker = None;
         self.hovered_action = None;
         self.hovered_style = None;
-        self.hovered_qr = None;
         self.size_editor = Some(SizeEditorState::open(sel, anchor_rect, mb, scale));
     }
 
@@ -1124,7 +1126,6 @@ impl CaptureSession {
                 | DragMode::ColorPickerHue
                 | DragMode::ColorPickerAlpha
         ) && self.hovered_action.is_none()
-            && self.hovered_qr.is_none()
             && !self.hovered_size_badge
             && self.toolbar_menu == ToolbarMenu::None
             && self.canvas.active_tool.is_none()
@@ -1561,12 +1562,10 @@ impl CaptureSession {
                     self.hovered_snap = self.find_snap_rect(pt);
                     self.hovered_action = None;
                     self.hovered_style = None;
-                    self.hovered_qr = None;
                     self.hovered_size_badge = false;
                 } else {
                     self.hovered_snap = None;
                     self.hovered_action = self.hit_toolbar(pt);
-                    self.hovered_qr = self.hit_qr_bar(pt);
                     self.hovered_size_badge = self.hit_size_badge(pt).is_some();
                     self.update_style_hover(pt);
                     if self.canvas.is_drawing_polyline() {
@@ -2521,10 +2520,11 @@ mod tests {
     }
 
     #[test]
-    fn qr_bar_layout_hit_testing_and_clearing() {
+    fn qr_toolbar_icon_and_popover_menu_interaction() {
         let mut s = test_session();
         s.selection = Some(PhysicalRect::new(120, 100, 420, 300));
-        assert!(s.qr_bar_layout().is_none());
+        assert!(s.toolbar_layout().unwrap().qr_button.is_none());
+        assert!(s.qr_menu_layout().is_none());
 
         s.set_qr_results(vec![
             rustpin_ocr::QrDetection {
@@ -2537,45 +2537,51 @@ mod tests {
             },
         ]);
 
-        let layout = s.qr_bar_layout().expect("qr bar should be laid out");
-        let toolbar = s.toolbar_layout().expect("toolbar layout");
-        assert!(layout.bar_rect.intersect(&toolbar.bar_rect).is_none());
-        assert!(layout.open_rect.is_some());
-        assert!(layout.prev_rect.is_some());
-        assert!(layout.next_rect.is_some());
-
         let center = |r: PhysicalRect| {
             PhysicalPoint::new(r.x + r.width as i32 / 2, r.y + r.height as i32 / 2)
         };
+        let toolbar = s.toolbar_layout().expect("toolbar layout");
+        let qr_btn = toolbar
+            .qr_button
+            .expect("qr icon should appear inside toolbar");
+        assert_eq!(s.hit_toolbar(center(qr_btn)), Some(ToolbarAction::QrCode));
+
+        // 点击二维码图标弹出悬浮卡片菜单
+        assert!(s.trigger_toolbar(ToolbarAction::QrCode).is_none());
+        assert_eq!(s.toolbar_menu, ToolbarMenu::Qr);
+        let menu = s.qr_menu_layout().expect("qr popover menu");
+        assert!(menu.rect.intersect(&toolbar.bar_rect).is_none());
+        assert!(menu.open_rect.is_some());
+        assert!(menu.prev_rect.is_some());
+        assert!(menu.next_rect.is_some());
+        assert!(s.point_in_toolbar_menu(center(menu.preview_box)));
+
         assert_eq!(
-            s.hit_qr_bar(center(layout.copy_rect)),
-            Some(QrBarAction::Copy)
+            s.hit_toolbar(center(menu.copy_rect)),
+            Some(ToolbarAction::QrCopy)
         );
         assert_eq!(
-            s.hit_qr_bar(center(layout.open_rect.unwrap())),
-            Some(QrBarAction::OpenUrl)
+            s.hit_toolbar(center(menu.open_rect.unwrap())),
+            Some(ToolbarAction::QrOpenUrl)
         );
         assert_eq!(
-            s.hit_qr_bar(center(layout.next_rect.unwrap())),
-            Some(QrBarAction::Next)
-        );
-        assert_eq!(
-            s.hit_qr_bar(center(layout.dismiss_rect)),
-            Some(QrBarAction::Dismiss)
+            s.hit_toolbar(center(menu.next_rect.unwrap())),
+            Some(ToolbarAction::QrNext)
         );
 
-        // 切换到纯文本结果后不再显示「打开链接」按钮
+        // 切换到纯文本结果后不再显示「打开链接」项并重置已复制状态
         s.qr_copied = true;
-        s.step_qr(1);
+        assert!(s.trigger_toolbar(ToolbarAction::QrNext).is_none());
         assert_eq!(s.qr_index, 1);
         assert!(!s.qr_copied);
-        let layout2 = s.qr_bar_layout().expect("qr bar after step");
-        assert!(layout2.open_rect.is_none());
+        let menu2 = s.qr_menu_layout().expect("qr popover menu after step");
+        assert!(menu2.open_rect.is_none());
 
-        // 移动选区时清空旧二维码结果
+        // 移动选区时清空旧二维码结果并收起菜单、隐藏工具栏图标
         s.nudge(4, 0);
         assert!(s.qr_results.is_empty());
-        assert!(s.qr_bar_layout().is_none());
+        assert_eq!(s.toolbar_menu, ToolbarMenu::None);
+        assert!(s.toolbar_layout().unwrap().qr_button.is_none());
     }
 
     #[test]

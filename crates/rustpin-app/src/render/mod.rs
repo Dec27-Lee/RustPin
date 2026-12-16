@@ -25,8 +25,8 @@ use crate::canvas::{
 };
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
-    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, QrBarAction,
-    ShapeHit, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
+    ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, ShapeHit,
+    StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
 };
 use crate::size_editor::{SizeEditorHit, SizeField};
 use crate::text::TextRun;
@@ -34,10 +34,9 @@ use crate::text::TextRun;
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
 use self::overlays::{
-    collect_qr_bar_bounds, collect_region_frame_bounds, collect_ruler_bounds,
-    collect_size_editor_bounds, compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler,
-    draw_qr_bar, draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout,
-    draw_size_editor, magnifier_panel_rect,
+    collect_region_frame_bounds, collect_ruler_bounds, collect_size_editor_bounds,
+    compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler, draw_region_frame,
+    draw_shortcut_guide, draw_shortcut_guide_with_layout, draw_size_editor, magnifier_panel_rect,
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_arrow_handle_bounds, collect_mosaic_rect_bounds,
@@ -99,7 +98,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 11;
+const LAYER_COUNT: usize = 10;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -109,8 +108,7 @@ const LAYER_RULER: usize = 5;
 const LAYER_GUIDE: usize = 6;
 const LAYER_MAGNIFIER: usize = 7;
 const LAYER_COLOR_PICKER: usize = 8;
-const LAYER_QR_BAR: usize = 9;
-const LAYER_SIZE_EDITOR: usize = 10;
+const LAYER_SIZE_EDITOR: usize = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -155,6 +153,12 @@ enum LayerKey {
         toolbar_menu: ToolbarMenu,
         hovered_action: Option<ToolbarAction>,
         can_undo: bool,
+        has_qr: bool,
+        qr_text: String,
+        qr_is_url: bool,
+        qr_index: usize,
+        qr_total: usize,
+        qr_copied: bool,
     },
     StyleBar {
         bar_rect: PhysicalRect,
@@ -217,15 +221,6 @@ enum LayerKey {
         alpha_text: String,
         select_all_pending: bool,
         hovered: Option<PickerHit>,
-    },
-    QrBar {
-        bar_rect: PhysicalRect,
-        text: String,
-        is_url: bool,
-        qr_index: usize,
-        qr_total: usize,
-        copied: bool,
-        hovered: Option<QrBarAction>,
     },
     SizeEditor {
         panel_rect: PhysicalRect,
@@ -325,10 +320,6 @@ pub fn render_monitor(
 
     if let Some(picker) = &session.color_picker {
         draw_color_picker(&mut surface, picker, mb, &mut texts);
-    }
-
-    if let Some(qr_layout) = session.qr_bar_layout() {
-        draw_qr_bar(&mut surface, session, &qr_layout, mb, scale, &mut texts);
     }
 
     if let Some(editor) = &session.size_editor {
@@ -513,6 +504,23 @@ pub fn render_monitor_incremental(
     if session.selection.is_some() {
         if let Some(layout) = session.toolbar_layout() {
             if layout.bar_rect.intersect(&mb).is_some() {
+                let (qr_text, qr_is_url, qr_index, qr_total, qr_copied) =
+                    if session.toolbar_menu == ToolbarMenu::Qr {
+                        session
+                            .current_qr()
+                            .map(|qr| {
+                                (
+                                    qr.text.clone(),
+                                    qr.is_url,
+                                    session.qr_index,
+                                    session.qr_results.len(),
+                                    session.qr_copied,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Default::default()
+                    };
                 curr_keys[LAYER_TOOLBAR] = LayerKey::Toolbar {
                     bar_rect: layout.bar_rect,
                     active_tool: session.canvas.active_tool,
@@ -521,6 +529,12 @@ pub fn render_monitor_incremental(
                     toolbar_menu: session.toolbar_menu,
                     hovered_action: session.hovered_action,
                     can_undo: session.canvas.can_undo(),
+                    has_qr: layout.qr_button.is_some(),
+                    qr_text,
+                    qr_is_url,
+                    qr_index,
+                    qr_total,
+                    qr_copied,
                 };
                 collect_toolbar_bounds(
                     session,
@@ -682,26 +696,7 @@ pub fn render_monitor_incremental(
         }
     }
 
-    // 9: 选区二维码识别结果悬浮条
-    let qr_layout = session.qr_bar_layout();
-    if let Some(ref ql) = qr_layout {
-        if ql.bar_rect.intersect(&mb).is_some() {
-            if let Some(qr) = session.current_qr() {
-                curr_keys[LAYER_QR_BAR] = LayerKey::QrBar {
-                    bar_rect: ql.bar_rect,
-                    text: qr.text.clone(),
-                    is_url: qr.is_url,
-                    qr_index: session.qr_index,
-                    qr_total: session.qr_results.len(),
-                    copied: session.qr_copied,
-                    hovered: session.hovered_qr,
-                };
-                collect_qr_bar_bounds(ql, mb, scale, mon_local, &mut curr_rects[LAYER_QR_BAR]);
-            }
-        }
-    }
-
-    // 10: 选区尺寸与坐标内联编辑条
+    // 9: 选区尺寸与坐标内联编辑条
     if let Some(editor) = &session.size_editor {
         let panel_rect = editor.layout().panel_rect;
         if panel_rect.intersect(&mb).is_some() {
@@ -875,11 +870,6 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_COLOR_PICKER] {
         if let Some(picker) = &session.color_picker {
             draw_color_picker(&mut surface, picker, mb, &mut texts);
-        }
-    }
-    if redraw[LAYER_QR_BAR] {
-        if let Some(ref ql) = qr_layout {
-            draw_qr_bar(&mut surface, session, ql, mb, scale, &mut texts);
         }
     }
     if redraw[LAYER_SIZE_EDITOR] {
@@ -1429,7 +1419,7 @@ mod tests {
             &mut state,
         );
 
-        // 5.8 二维码结果悬浮条展示、切换、复制反馈与关闭增量渲染校验
+        // 5.8 工具栏二维码图标出现、点击展开悬浮菜单、切换与复制反馈及收起增量渲染校验
         session.set_qr_results(vec![
             rustpin_ocr::QrDetection {
                 text: "https://github.com/just4pepsi/RustPin".into(),
@@ -1441,7 +1431,15 @@ mod tests {
             },
         ]);
         assert_step(
-            "qr-bar-shown",
+            "qr-toolbar-icon-shown",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        let _ = session.trigger_toolbar(ToolbarAction::QrCode);
+        assert_step(
+            "qr-toolbar-menu-open",
             &session,
             &mut inc_buf,
             &mut ref_buf,
@@ -1450,7 +1448,7 @@ mod tests {
         session.step_qr(1);
         session.qr_copied = true;
         assert_step(
-            "qr-bar-next-copied",
+            "qr-toolbar-menu-next-copied",
             &session,
             &mut inc_buf,
             &mut ref_buf,
@@ -1458,7 +1456,7 @@ mod tests {
         );
         session.clear_qr();
         assert_step(
-            "qr-bar-dismissed",
+            "qr-toolbar-icon-cleared",
             &session,
             &mut inc_buf,
             &mut ref_buf,

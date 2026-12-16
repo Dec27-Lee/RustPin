@@ -43,8 +43,8 @@ use crate::config::AnnotationPrefs;
 
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
-    ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction,
-    ResizeHandle, ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget,
+    ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, ResizeHandle,
+    ShapeHit, SizeEditorClickResult, StyleAction, StylePopover, StyleWidget, ToolbarAction,
     ToolbarMenu,
 };
 use crate::size_editor::SizeEditorHit;
@@ -732,11 +732,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
             } else if shared.session.hit_toolbar(gp).is_some()
                 || shared.session.hit_style_bar(gp).is_some()
-                || shared.session.hit_qr_bar(gp).is_some()
                 || shared.session.hit_size_badge(gp).is_some()
             {
                 IDC_HAND
-            } else if shared.session.point_in_qr_bar(gp) {
+            } else if shared.session.point_in_toolbar_menu(gp) {
                 IDC_ARROW
             } else if let Some(hit) = shared
                 .session
@@ -808,11 +807,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             if shared.session.toolbar_menu != ToolbarMenu::None {
                 if let Some(action) = shared.session.hit_toolbar(pt) {
-                    if let Some(outcome) = shared.session.trigger_toolbar(action) {
-                        shared.finish(outcome);
-                    } else {
-                        shared.invalidate_all();
-                    }
+                    execute_toolbar_action(&mut shared, action);
+                    return LRESULT(0);
+                }
+                if shared.session.point_in_toolbar_menu(pt) {
                     return LRESULT(0);
                 }
                 shared.session.toolbar_menu = ToolbarMenu::None;
@@ -827,41 +825,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             shared.session.style_popover = StylePopover::None;
             if let Some(action) = shared.session.hit_toolbar(pt) {
-                if let Some(outcome) = shared.session.trigger_toolbar(action) {
-                    shared.finish(outcome);
-                } else {
-                    shared.invalidate_all();
-                }
-                return LRESULT(0);
-            }
-            if let Some(action) = shared.session.hit_qr_bar(pt) {
-                match action {
-                    QrBarAction::Copy => {
-                        if let Some(qr) = shared.session.current_qr() {
-                            if write_text_to_clipboard(&qr.text).is_ok() {
-                                shared.session.qr_copied = true;
-                            }
-                        }
-                    }
-                    QrBarAction::OpenUrl => {
-                        if let Some(qr) = shared.session.current_qr() {
-                            if qr.is_url && rustpin_ocr::is_safe_http_url(&qr.text) {
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg(&qr.text)
-                                    .spawn();
-                                shared.finish(CaptureOutcome::Cancelled);
-                                return LRESULT(0);
-                            }
-                        }
-                    }
-                    QrBarAction::Prev => shared.session.step_qr(-1),
-                    QrBarAction::Next => shared.session.step_qr(1),
-                    QrBarAction::Dismiss => shared.session.clear_qr(),
-                }
-                shared.invalidate_all();
-                return LRESULT(0);
-            }
-            if shared.session.point_in_qr_bar(pt) {
+                execute_toolbar_action(&mut shared, action);
                 return LRESULT(0);
             }
             if let Some(badge_rect) = shared.session.hit_size_badge(pt) {
@@ -1046,6 +1010,38 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn execute_toolbar_action(shared: &mut SharedState, action: ToolbarAction) {
+    match action {
+        ToolbarAction::QrCopy => {
+            if let Some(qr) = shared.session.current_qr() {
+                if write_text_to_clipboard(&qr.text).is_ok() {
+                    shared.session.qr_copied = true;
+                }
+            }
+            shared.invalidate_all();
+        }
+        ToolbarAction::QrOpenUrl => {
+            if let Some(qr) = shared.session.current_qr() {
+                if qr.is_url && rustpin_ocr::is_safe_http_url(&qr.text) {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&qr.text)
+                        .spawn();
+                    shared.finish(CaptureOutcome::Cancelled);
+                    return;
+                }
+            }
+            shared.invalidate_all();
+        }
+        other => {
+            if let Some(outcome) = shared.session.trigger_toolbar(other) {
+                shared.finish(outcome);
+            } else {
+                shared.invalidate_all();
+            }
+        }
     }
 }
 

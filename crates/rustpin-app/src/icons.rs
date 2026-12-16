@@ -495,10 +495,17 @@ pub(crate) fn draw_toolbar_icon_sized(
                 front_stroke.min(back_stroke)
             });
         }
+        ToolbarAction::QrCode => {
+            draw_qr_icon(surface, cx, cy, box_px, color);
+        }
         ToolbarAction::ToggleArrowMenu
         | ToolbarAction::ToggleTextMenu
         | ToolbarAction::SelectArrowGroupTool(_)
-        | ToolbarAction::SelectTextGroupTool(_) => {}
+        | ToolbarAction::SelectTextGroupTool(_)
+        | ToolbarAction::QrCopy
+        | ToolbarAction::QrOpenUrl
+        | ToolbarAction::QrPrev
+        | ToolbarAction::QrNext => {}
     }
 }
 
@@ -1428,6 +1435,34 @@ pub(crate) fn draw_qr_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: 
     });
 }
 
+/// 外部链接跳转图标（左下圆角框 + 右上角斜向箭头，供二维码菜单「打开链接」使用）。
+pub(crate) fn draw_external_link_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let hs = stroke_half(box_px, SW_DETAIL);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let mut d = f32::INFINITY;
+        // 开放圆角方框（左下主体，右上留开口给箭头）
+        let r = 2.2;
+        d = d.min(sd_segment(p, Vec2::new(11.6, 6.2), Vec2::new(7.4, 6.2)));
+        d = d.min(sd_arc(p, Vec2::new(7.4, 8.4), r, PI, FRAC_PI_2));
+        d = d.min(sd_segment(p, Vec2::new(5.2, 8.4), Vec2::new(5.2, 16.6)));
+        d = d.min(sd_arc(p, Vec2::new(7.4, 16.6), r, FRAC_PI_2, FRAC_PI_2));
+        d = d.min(sd_segment(p, Vec2::new(7.4, 18.8), Vec2::new(15.6, 18.8)));
+        d = d.min(sd_arc(p, Vec2::new(15.6, 16.6), r, 0.0, FRAC_PI_2));
+        d = d.min(sd_segment(p, Vec2::new(17.8, 16.6), Vec2::new(17.8, 12.4)));
+        // 右上角斜向箭头与箭翼
+        d = d.min(sd_segment(p, Vec2::new(11.2, 12.8), Vec2::new(18.6, 5.4)));
+        d = d.min(sd_segment(p, Vec2::new(13.6, 5.4), Vec2::new(18.6, 5.4)));
+        d = d.min(sd_segment(p, Vec2::new(18.6, 5.4), Vec2::new(18.6, 10.4)));
+        d - hs
+    });
+}
+
 /// 实心抗锯齿三角形（供二级样式条实心箭头/锥形箭头预览使用）。
 pub(crate) fn fill_triangle_aa(
     surface: &mut Surface<'_>,
@@ -1654,6 +1689,9 @@ mod tests {
                 draw_app_icon(s, PhysicalRect::new(13, 13, 22, 22))
             }),
             ("qr", |s| draw_qr_icon(s, 24.0, 24.0, 22.0, ACCENT)),
+            ("external_link", |s| {
+                draw_external_link_icon(s, 24.0, 24.0, 20.0, ACCENT)
+            }),
         ];
 
         for (name, draw_fn) in draw_fns {

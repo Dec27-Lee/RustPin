@@ -14,9 +14,9 @@ use crate::text::{measure_text_width, TextStyle};
 use crate::theme::ToolbarTheme;
 
 use super::{
-    CaptureOutcome, CaptureSession, DragMode, PopupLayout, QrBarAction, QrBarLayout, SliderTarget,
-    StyleAction, StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction,
-    ToolbarButton, ToolbarLayout, ToolbarMenu, ToolbarMenuLayout,
+    CaptureOutcome, CaptureSession, DragMode, PopupLayout, QrMenuLayout, SliderTarget, StyleAction,
+    StyleBarLayout, StyleItem, StylePopover, StyleWidget, ToolbarAction, ToolbarButton,
+    ToolbarLayout, ToolbarMenu, ToolbarMenuLayout,
 };
 
 impl CaptureSession {
@@ -54,11 +54,13 @@ impl CaptureSession {
         let div_w = m.divider_w;
         let chevron_w = (16.0 * m.scale).round() as i32;
         let editing_pin = self.pin_image_bounds.is_some();
-        let count = if editing_pin {
+        let has_qr = !self.qr_results.is_empty();
+        let base_count = if editing_pin {
             13
         } else {
             ToolbarAction::ALL.len() as i32
         };
+        let count = base_count + i32::from(has_qr);
         let bar_w = m.pad_x * 2
             + m.grip_w
             + m.btn_size * count
@@ -82,6 +84,7 @@ impl CaptureSession {
             action: ToolbarAction::Pin,
             rect: PhysicalRect::default(),
         }; 15];
+        let mut qr_button = None;
         let mut dividers = [0i32; 2];
         let mut arrow_chevron_rect = PhysicalRect::default();
         let mut text_chevron_rect = PhysicalRect::default();
@@ -124,11 +127,21 @@ impl CaptureSession {
                 cx += chevron_w;
             }
             cx += m.gap;
+            if raw_action == ToolbarAction::Translate && has_qr {
+                qr_button = Some(PhysicalRect::new(
+                    cx,
+                    by,
+                    m.btn_size as u32,
+                    m.btn_size as u32,
+                ));
+                cx += m.btn_size + m.gap;
+            }
         }
 
         Some(ToolbarLayout {
             bar_rect,
             buttons,
+            qr_button,
             arrow_chevron_rect,
             text_chevron_rect,
             dividers,
@@ -137,7 +150,10 @@ impl CaptureSession {
 
     /// 箭头/折线 或 文本/水印 组合按钮的 PixPin 风格悬浮下拉切换菜单（默认在工具栏上方弹出，空间不足时下翻）。
     pub fn toolbar_menu_layout(&self) -> Option<ToolbarMenuLayout> {
-        if self.toolbar_menu == ToolbarMenu::None {
+        if !matches!(
+            self.toolbar_menu,
+            ToolbarMenu::ArrowGroup | ToolbarMenu::TextGroup
+        ) {
             return None;
         }
         let bar = self.toolbar_layout()?;
@@ -156,7 +172,7 @@ impl CaptureSession {
         let anchor_btn = match self.toolbar_menu {
             ToolbarMenu::ArrowGroup => bar.buttons[2].rect,
             ToolbarMenu::TextGroup => bar.buttons[3].rect,
-            ToolbarMenu::None => return None,
+            ToolbarMenu::None | ToolbarMenu::Qr => return None,
         };
         let anchor_x = anchor_btn.x - (6.0 * scale).round() as i32;
         let mx = anchor_x.clamp(mb.x + 8, (mb.right() - menu_w - 8).max(mb.x + 8));
@@ -182,13 +198,115 @@ impl CaptureSession {
                 (ToolKind::Text, "文本", "Shift+8", r0),
                 (ToolKind::Watermark, "水印", "Shift+-", r1),
             ],
-            ToolbarMenu::None => return None,
+            ToolbarMenu::None | ToolbarMenu::Qr => return None,
         };
         Some(ToolbarMenuLayout {
             kind: self.toolbar_menu,
             rect: PhysicalRect::new(mx, my, menu_w as u32, menu_h as u32),
             items,
         })
+    }
+
+    /// 工具栏二维码图标点击后弹出的紧凑悬浮卡片布局（默认在工具栏上方弹出，空间不足时下翻）。
+    pub fn qr_menu_layout(&self) -> Option<QrMenuLayout> {
+        if self.toolbar_menu != ToolbarMenu::Qr {
+            return None;
+        }
+        let qr = self.current_qr()?;
+        let bar = self.toolbar_layout()?;
+        let qr_btn = bar.qr_button?;
+        let monitor = self.monitor_for(PhysicalPoint::new(bar.bar_rect.x, bar.bar_rect.y))?;
+        let mb = monitor.bounds;
+        let scale = monitor.scale_factor().clamp(1.0, 3.0);
+
+        let pad = (8.0 * scale).round() as i32;
+        let gap = (6.0 * scale).round() as i32;
+        let row_h = (32.0 * scale).round() as i32;
+        let row_gap = (2.0 * scale).round() as i32;
+        let preview_h = (30.0 * scale).round() as i32;
+        let preview_pad_x = (8.0 * scale).round() as i32;
+        let multi = self.qr_results.len() > 1;
+        let hdr_h = if multi {
+            (22.0 * scale).round() as i32
+        } else {
+            0
+        };
+        let can_open = qr.is_url && rustpin_ocr::is_safe_http_url(&qr.text);
+
+        let sanitized = qr.text.replace(['\r', '\n', '\t'], " ");
+        let raw_text_w =
+            measure_text_width(&sanitized, TextStyle::UiCaption, scale).ceil() as i32 + 6;
+        let min_w = (208.0 * scale).round() as i32;
+        let max_w = ((288.0 * scale).round() as i32).min((mb.width as i32 - 16).max(180));
+        let menu_w = (raw_text_w + pad * 2 + preview_pad_x * 2).clamp(min_w.min(max_w), max_w);
+        let inner_w = (menu_w - pad * 2).max(120);
+
+        let mut menu_h = pad * 2 + preview_h + gap + row_h;
+        if multi {
+            menu_h += hdr_h + (4.0 * scale).round() as i32;
+        }
+        if can_open {
+            menu_h += row_gap + row_h;
+        }
+
+        let gap_y = (8.0 * scale).round() as i32;
+        let anchor_cx = qr_btn.x + qr_btn.width as i32 / 2;
+        let mx = (anchor_cx - menu_w / 2).clamp(mb.x + 8, (mb.right() - menu_w - 8).max(mb.x + 8));
+        let my = if bar.bar_rect.y - gap_y - menu_h >= mb.y + 8 {
+            bar.bar_rect.y - gap_y - menu_h
+        } else {
+            (bar.bar_rect.bottom() + gap_y).min((mb.bottom() - menu_h - 8).max(mb.y + 8))
+        };
+
+        let mut y = my + pad;
+        let (header_rect, prev_rect, count_rect, next_rect) = if multi {
+            let hr = PhysicalRect::new(mx + pad, y, inner_w as u32, hdr_h as u32);
+            let pbtn_w = (20.0 * scale).round() as i32;
+            let cnt_txt = format!("{}/{}", self.qr_index + 1, self.qr_results.len());
+            let cnt_w = (measure_text_width(&cnt_txt, TextStyle::UiCaption, scale).ceil() as i32
+                + (6.0 * scale).round() as i32)
+                .max((26.0 * scale).round() as i32);
+            let nr = PhysicalRect::new(hr.right() - pbtn_w, y, pbtn_w as u32, hdr_h as u32);
+            let cr = PhysicalRect::new(nr.x - cnt_w, y, cnt_w as u32, hdr_h as u32);
+            let pr = PhysicalRect::new(cr.x - pbtn_w, y, pbtn_w as u32, hdr_h as u32);
+            y += hdr_h + (4.0 * scale).round() as i32;
+            (Some(hr), Some(pr), Some(cr), Some(nr))
+        } else {
+            (None, None, None, None)
+        };
+
+        let preview_box = PhysicalRect::new(mx + pad, y, inner_w as u32, preview_h as u32);
+        let preview_text = PhysicalRect::new(
+            preview_box.x + preview_pad_x,
+            preview_box.y,
+            (inner_w - preview_pad_x * 2).max(32) as u32,
+            preview_h as u32,
+        );
+        y += preview_h + gap;
+
+        let copy_rect = PhysicalRect::new(mx + pad, y, inner_w as u32, row_h as u32);
+        y += row_h + row_gap;
+        let open_rect =
+            can_open.then(|| PhysicalRect::new(mx + pad, y, inner_w as u32, row_h as u32));
+
+        Some(QrMenuLayout {
+            rect: PhysicalRect::new(mx, my, menu_w as u32, menu_h as u32),
+            header_rect,
+            prev_rect,
+            count_rect,
+            next_rect,
+            preview_box,
+            preview_text,
+            copy_rect,
+            open_rect,
+        })
+    }
+
+    /// 判断光标是否位于任意已展开的工具栏悬浮菜单内部（用于阻断穿透到画布拖拽）。
+    pub fn point_in_toolbar_menu(&self, pt: PhysicalPoint) -> bool {
+        self.toolbar_menu_layout()
+            .is_some_and(|m| m.rect.contains(pt))
+            || self.qr_menu_layout().is_some_and(|m| m.rect.contains(pt))
     }
 
     /// 切换箭头/折线工具组中的子工具并立即激活（供下拉菜单及 Shift+2 / Shift+3 快捷键调用）。
@@ -976,8 +1094,22 @@ impl CaptureSession {
                 return Some(match menu.kind {
                     ToolbarMenu::ArrowGroup => ToolbarAction::SelectArrowGroupTool(kind),
                     ToolbarMenu::TextGroup => ToolbarAction::SelectTextGroupTool(kind),
-                    ToolbarMenu::None => return None,
+                    ToolbarMenu::None | ToolbarMenu::Qr => return None,
                 });
+            }
+        }
+        if let Some(qr_menu) = self.qr_menu_layout() {
+            if qr_menu.open_rect.is_some_and(|r| r.contains(pt)) {
+                return Some(ToolbarAction::QrOpenUrl);
+            }
+            if qr_menu.copy_rect.contains(pt) {
+                return Some(ToolbarAction::QrCopy);
+            }
+            if qr_menu.prev_rect.is_some_and(|r| r.contains(pt)) {
+                return Some(ToolbarAction::QrPrev);
+            }
+            if qr_menu.next_rect.is_some_and(|r| r.contains(pt)) {
+                return Some(ToolbarAction::QrNext);
             }
         }
         let layout = self.toolbar_layout()?;
@@ -986,6 +1118,9 @@ impl CaptureSession {
         }
         if layout.text_chevron_rect.contains(pt) {
             return Some(ToolbarAction::ToggleTextMenu);
+        }
+        if layout.qr_button.is_some_and(|r| r.contains(pt)) {
+            return Some(ToolbarAction::QrCode);
         }
         layout
             .buttons
@@ -1014,6 +1149,28 @@ impl CaptureSession {
                 self.style_popover = StylePopover::None;
                 None
             }
+            ToolbarAction::QrCode => {
+                if self.qr_results.is_empty() {
+                    self.toolbar_menu = ToolbarMenu::None;
+                } else {
+                    self.toolbar_menu = if self.toolbar_menu == ToolbarMenu::Qr {
+                        ToolbarMenu::None
+                    } else {
+                        ToolbarMenu::Qr
+                    };
+                }
+                self.style_popover = StylePopover::None;
+                None
+            }
+            ToolbarAction::QrPrev => {
+                self.step_qr(-1);
+                None
+            }
+            ToolbarAction::QrNext => {
+                self.step_qr(1);
+                None
+            }
+            ToolbarAction::QrCopy | ToolbarAction::QrOpenUrl => None,
             ToolbarAction::SelectArrowGroupTool(kind) => {
                 self.select_arrow_group_tool(kind);
                 None
@@ -1137,199 +1294,7 @@ impl CaptureSession {
         }
     }
 
-    /// 选区内检测到二维码时，在工具栏下方（自动避让屏幕边界与选区）生成紧凑的二维码识别结果条。
-    pub fn qr_bar_layout(&self) -> Option<QrBarLayout> {
-        if self.drag != DragMode::Idle
-            || self.color_picker.is_some()
-            || self.size_editor.is_some()
-            || self.toolbar_menu != ToolbarMenu::None
-            || self.style_popover != StylePopover::None
-        {
-            return None;
-        }
-        let qr = self.current_qr()?;
-        let sel = self.selection?;
-        let toolbar = self.toolbar_layout()?;
-        let monitor =
-            self.monitor_for(PhysicalPoint::new(toolbar.bar_rect.x, toolbar.bar_rect.y))?;
-        let mb = monitor.bounds;
-        let scale = monitor.scale_factor().clamp(1.0, 3.0);
-
-        let bar_h = (36.0 * scale).round() as i32;
-        let pad_x = (10.0 * scale).round() as i32;
-        let gap = (6.0 * scale).round() as i32;
-        let btn_h = (24.0 * scale).round() as i32;
-        let icon_w = (20.0 * scale).round() as i32;
-
-        let copy_label = if self.qr_copied {
-            "已复制"
-        } else {
-            "复制"
-        };
-        let copy_w = (measure_text_width(copy_label, TextStyle::UiCaption, scale).ceil() as i32
-            + (16.0 * scale).round() as i32)
-            .max((50.0 * scale).round() as i32);
-        let open_w = qr.is_url.then(|| {
-            (measure_text_width("打开链接", TextStyle::UiCaption, scale).ceil() as i32
-                + (16.0 * scale).round() as i32)
-                .max((68.0 * scale).round() as i32)
-        });
-        let dismiss_w = btn_h;
-
-        let multi = self.qr_results.len() > 1;
-        let pager_btn_w = (20.0 * scale).round() as i32;
-        let pager_gap = (2.0 * scale).round() as i32;
-        let count_w = if multi {
-            let count_txt = format!("{}/{}", self.qr_index + 1, self.qr_results.len());
-            (measure_text_width(&count_txt, TextStyle::UiCaption, scale).ceil() as i32
-                + (6.0 * scale).round() as i32)
-                .max((26.0 * scale).round() as i32)
-        } else {
-            0
-        };
-        let pager_total = if multi {
-            pager_btn_w * 2 + count_w + pager_gap * 2
-        } else {
-            0
-        };
-
-        let fixed_w = pad_x * 2
-            + icon_w
-            + gap
-            + if multi { pager_total + gap } else { 0 }
-            + copy_w
-            + gap
-            + open_w.map_or(0, |w| w + gap)
-            + dismiss_w;
-
-        let max_bar_w = (mb.width as i32 - 16).max(240);
-        let max_text_w = (max_bar_w - fixed_w - gap)
-            .min((280.0 * scale).round() as i32)
-            .max((96.0 * scale).round() as i32);
-        let min_text_w = (120.0 * scale).round() as i32;
-
-        let sanitized = qr.text.replace(['\r', '\n', '\t'], " ");
-        let raw_text_w =
-            measure_text_width(&sanitized, TextStyle::UiRegular, scale).ceil() as i32 + 4;
-        let text_w = raw_text_w.clamp(min_text_w.min(max_text_w), max_text_w);
-        let bar_w = (fixed_w + text_w + gap).min(max_bar_w);
-
-        let gap_y = (6.0 * scale).round() as i32;
-        let style_rect = self.style_bar_layout().map(|s| s.bar_rect);
-        let stack_bottom = style_rect.map_or(toolbar.bar_rect.bottom(), |s| {
-            s.bottom().max(toolbar.bar_rect.bottom())
-        });
-        let stack_top = style_rect.map_or(toolbar.bar_rect.y, |s| s.y.min(toolbar.bar_rect.y));
-
-        let bar_x = (toolbar.bar_rect.right() - bar_w)
-            .clamp(mb.x + 8, (mb.right() - bar_w - 8).max(mb.x + 8));
-
-        let fits_y = |y: i32| y >= mb.y + 8 && y + bar_h + 8 <= mb.bottom();
-        let overlaps_bars = |cand: PhysicalRect| {
-            cand.intersect(&toolbar.bar_rect).is_some()
-                || style_rect.is_some_and(|s| cand.intersect(&s).is_some())
-        };
-        let make_cand = |y: i32| PhysicalRect::new(bar_x, y, bar_w as u32, bar_h as u32);
-
-        let candidates = [
-            stack_bottom + gap_y,
-            stack_top - gap_y - bar_h,
-            sel.y - gap_y - bar_h,
-            sel.bottom() + gap_y,
-        ];
-        let bar_y = candidates
-            .into_iter()
-            .find(|&y| {
-                let c = make_cand(y);
-                fits_y(y) && c.intersect(&sel).is_none() && !overlaps_bars(c)
-            })
-            .or_else(|| {
-                candidates
-                    .into_iter()
-                    .find(|&y| fits_y(y) && !overlaps_bars(make_cand(y)))
-            })
-            .unwrap_or_else(|| {
-                (stack_bottom + gap_y).clamp(mb.y + 8, (mb.bottom() - bar_h - 8).max(mb.y + 8))
-            });
-
-        let bar_rect = PhysicalRect::new(bar_x, bar_y, bar_w as u32, bar_h as u32);
-        let cy = bar_y + bar_h / 2;
-        let btn_y = bar_y + (bar_h - btn_h) / 2;
-
-        let mut cx = bar_x + pad_x;
-        let icon_cx = cx + icon_w / 2;
-        let icon_cy = cy;
-        cx += icon_w + gap;
-
-        let text_rect = PhysicalRect::new(cx, bar_y, text_w as u32, bar_h as u32);
-        cx += text_w + gap;
-
-        let (prev_rect, count_rect, next_rect) = if multi {
-            let pr = PhysicalRect::new(cx, btn_y, pager_btn_w as u32, btn_h as u32);
-            cx += pager_btn_w + (2.0 * scale).round() as i32;
-            let cr = PhysicalRect::new(cx, bar_y, count_w as u32, bar_h as u32);
-            cx += count_w + (2.0 * scale).round() as i32;
-            let nr = PhysicalRect::new(cx, btn_y, pager_btn_w as u32, btn_h as u32);
-            cx += pager_btn_w + gap;
-            (Some(pr), Some(cr), Some(nr))
-        } else {
-            (None, None, None)
-        };
-
-        let copy_rect = PhysicalRect::new(cx, btn_y, copy_w as u32, btn_h as u32);
-        cx += copy_w + gap;
-
-        let open_rect = open_w.map(|w| {
-            let r = PhysicalRect::new(cx, btn_y, w as u32, btn_h as u32);
-            cx += w + gap;
-            r
-        });
-
-        let dismiss_x = (bar_rect.right() - pad_x - dismiss_w).max(cx);
-        let dismiss_rect = PhysicalRect::new(dismiss_x, btn_y, dismiss_w as u32, btn_h as u32);
-
-        Some(QrBarLayout {
-            bar_rect,
-            icon_cx,
-            icon_cy,
-            text_rect,
-            prev_rect,
-            count_rect,
-            next_rect,
-            copy_rect,
-            open_rect,
-            dismiss_rect,
-        })
-    }
-
-    /// 命中检测二维码结果条上的交互按钮。
-    pub fn hit_qr_bar(&self, pt: PhysicalPoint) -> Option<QrBarAction> {
-        let layout = self.qr_bar_layout()?;
-        if layout.dismiss_rect.contains(pt) {
-            return Some(QrBarAction::Dismiss);
-        }
-        if layout.open_rect.is_some_and(|r| r.contains(pt)) {
-            return Some(QrBarAction::OpenUrl);
-        }
-        if layout.copy_rect.contains(pt) {
-            return Some(QrBarAction::Copy);
-        }
-        if layout.prev_rect.is_some_and(|r| r.contains(pt)) {
-            return Some(QrBarAction::Prev);
-        }
-        if layout.next_rect.is_some_and(|r| r.contains(pt)) {
-            return Some(QrBarAction::Next);
-        }
-        None
-    }
-
-    /// 判断光标是否位于二维码结果条范围内（用于阻断穿透到选区拖拽）。
-    pub fn point_in_qr_bar(&self, pt: PhysicalPoint) -> bool {
-        self.qr_bar_layout()
-            .is_some_and(|layout| layout.bar_rect.contains(pt))
-    }
-
-    /// 判断光标是否命中选区左上角「宽 × 高」尺寸徽标，命中时返回该徽标的全局矩形（用于点击弹窗编辑）。
+    /// 判断光标是否命中选区左上角「宽 × 高」尺寸徽标，命中时返回该徽标的全局矩形（用于点击展开内联编辑条）。
     pub fn hit_size_badge(&self, pt: PhysicalPoint) -> Option<PhysicalRect> {
         if self.pin_image_bounds.is_some()
             || self.drag != DragMode::Idle

@@ -8,10 +8,10 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use crate::canvas::{ArrowStyle, LineStyle, ShapeKind, StrokeMode, ToolKind};
 use crate::floating_ui::{draw_tooltip_card, measure_tooltip};
 use crate::icons::{
-    draw_checkmark_icon, draw_chevron_icon, draw_corner_radius_icon, draw_mode_brush_icon,
-    draw_mode_rect_icon, draw_opacity_icon, draw_shape_ellipse_icon, draw_shape_rect_icon,
-    draw_spacing_icon, draw_text_bold_icon, draw_text_italic_icon, draw_text_outline_icon,
-    draw_thickness_icon, draw_toolbar_icon, fill_triangle_aa,
+    draw_checkmark_icon, draw_chevron_icon, draw_corner_radius_icon, draw_external_link_icon,
+    draw_mode_brush_icon, draw_mode_rect_icon, draw_opacity_icon, draw_shape_ellipse_icon,
+    draw_shape_rect_icon, draw_spacing_icon, draw_text_bold_icon, draw_text_italic_icon,
+    draw_text_outline_icon, draw_thickness_icon, draw_toolbar_icon, fill_triangle_aa,
 };
 use crate::session::{
     ArrowHit, CaptureSession, DragMode, PolylineHit, PopupLayout, ResizeHandle, ShapeHit,
@@ -19,9 +19,9 @@ use crate::session::{
 };
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ToolbarTheme, ACCENT, ACCENT_SOFT, DANGER, GLASS_BG, GLASS_BORDER, TEXT_HINT, TEXT_PRIMARY,
-    TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_GRIP, TOOLBAR_HOVER, TOOLBAR_ICON,
-    TOOLBAR_ICON_DISABLED, WHITE,
+    ToolbarTheme, ACCENT, ACCENT_SOFT, DANGER, GLASS_BG, GLASS_BORDER, SUCCESS_GREEN, SUCCESS_SOFT,
+    TEXT_HINT, TEXT_PRIMARY, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_GRIP,
+    TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
 use super::color_picker::draw_swatch_checkerboard;
@@ -294,6 +294,21 @@ pub(super) fn collect_toolbar_bounds(
         return;
     }
 
+    if let Some(qr_menu) = session.qr_menu_layout() {
+        let menu_local = PhysicalRect::new(
+            qr_menu.rect.x - mb.x,
+            qr_menu.rect.y - mb.y,
+            qr_menu.rect.width,
+            qr_menu.rect.height,
+        );
+        push_clamped(
+            out,
+            shadow_bounds(menu_local, (3.5 * scale).round() as i32),
+            mon_local,
+        );
+        return;
+    }
+
     if let Some(hovered_action) = session.hovered_action {
         let anchor_local = if hovered_action == ToolbarAction::ToggleArrowMenu {
             Some(PhysicalRect::new(
@@ -309,6 +324,10 @@ pub(super) fn collect_toolbar_bounds(
                 layout.text_chevron_rect.width,
                 layout.text_chevron_rect.height,
             ))
+        } else if hovered_action == ToolbarAction::QrCode {
+            layout
+                .qr_button
+                .map(|r| PhysicalRect::new(r.x - mb.x, r.y - mb.y, r.width, r.height))
         } else {
             layout
                 .buttons
@@ -470,6 +489,37 @@ pub(super) fn draw_toolbar(
         draw_toolbar_icon(surface, btn.action, cx, cy, theme.icon_scale, icon_color);
     }
 
+    // 检测到选区二维码时，在工具栏内动态渲染醒目的二维码图标按钮。
+    if let Some(qr_rect) = layout.qr_button {
+        let local = PhysicalRect::new(
+            qr_rect.x - mb.x,
+            qr_rect.y - mb.y,
+            qr_rect.width,
+            qr_rect.height,
+        );
+        let is_open = session.toolbar_menu == ToolbarMenu::Qr;
+        let hovered = session.hovered_action == Some(ToolbarAction::QrCode);
+        let bg = if is_open {
+            TOOLBAR_ACTIVE
+        } else if hovered {
+            ACCENT_SOFT
+        } else {
+            Rgba::new(0x25, 0x89, 0xFF, 0x1A)
+        };
+        surface.fill_rounded_rect(local, btn_radius, bg);
+        if hovered {
+            hovered_btn = Some((ToolbarAction::QrCode, local));
+        }
+        draw_toolbar_icon(
+            surface,
+            ToolbarAction::QrCode,
+            local.x as f32 + local.width as f32 * 0.5,
+            local.y as f32 + local.height as f32 * 0.5,
+            theme.icon_scale,
+            ACCENT,
+        );
+    }
+
     // 箭头/折线 与 文本/水印 组合下拉触发小三角按钮（紧贴槽位右侧，风格对齐 PixPin）。
     for (chev_rect, menu_kind, toggle_action) in [
         (
@@ -523,7 +573,7 @@ pub(super) fn draw_toolbar(
         let group_tool = match menu.kind {
             ToolbarMenu::ArrowGroup => session.arrow_group_tool,
             ToolbarMenu::TextGroup => session.text_group_tool,
-            ToolbarMenu::None => session.arrow_group_tool,
+            ToolbarMenu::None | ToolbarMenu::Qr => session.arrow_group_tool,
         };
         for (kind, label, shortcut, gr) in menu.items {
             let lr = PhysicalRect::new(gr.x - mb.x, gr.y - mb.y, gr.width, gr.height);
@@ -582,6 +632,176 @@ pub(super) fn draw_toolbar(
         return;
     }
 
+    // 点击工具栏二维码图标后弹出紧凑白底卡片菜单（内容预览 + 复制链接/内容 + 打开链接）。
+    if let Some(qr_menu) = session.qr_menu_layout() {
+        if let Some(qr) = session.current_qr() {
+            let to_local =
+                |r: PhysicalRect| PhysicalRect::new(r.x - mb.x, r.y - mb.y, r.width, r.height);
+            let menu_local = to_local(qr_menu.rect);
+            let menu_radius = 11.0 * scale;
+            surface.draw_soft_shadow(menu_local, menu_radius, (3.5 * scale).round() as i32);
+            surface.fill_rounded_rect(menu_local, menu_radius, TOOLBAR_BG);
+            surface.stroke_rounded_rect(
+                menu_local,
+                menu_radius,
+                theme.border_width,
+                TOOLBAR_BORDER,
+            );
+
+            if let (Some(hr), Some(pr), Some(cr), Some(nr)) = (
+                qr_menu.header_rect,
+                qr_menu.prev_rect,
+                qr_menu.count_rect,
+                qr_menu.next_rect,
+            ) {
+                let hl = to_local(hr);
+                let pl = to_local(pr);
+                let cl = to_local(cr);
+                let nl = to_local(nr);
+                texts.push(TextRun {
+                    x: hl.x + (2.0 * scale).round() as i32,
+                    y: hl.y,
+                    width: (pl.x - hl.x - 4).max(32),
+                    height: hl.height as i32,
+                    text: "识别到二维码".into(),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Left,
+                    color: TEXT_HINT,
+                });
+                let pager_r = 5.0 * scale;
+                if session.hovered_action == Some(ToolbarAction::QrPrev) {
+                    surface.fill_rounded_rect(pl, pager_r, TOOLBAR_HOVER);
+                }
+                if session.hovered_action == Some(ToolbarAction::QrNext) {
+                    surface.fill_rounded_rect(nl, pager_r, TOOLBAR_HOVER);
+                }
+                texts.push(TextRun {
+                    x: pl.x,
+                    y: pl.y,
+                    width: pl.width as i32,
+                    height: pl.height as i32,
+                    text: "‹".into(),
+                    style: TextStyle::UiSemibold,
+                    align: TextAlign::Center,
+                    color: TOOLBAR_ICON,
+                });
+                texts.push(TextRun {
+                    x: cl.x,
+                    y: cl.y,
+                    width: cl.width as i32,
+                    height: cl.height as i32,
+                    text: format!("{}/{}", session.qr_index + 1, session.qr_results.len()),
+                    style: TextStyle::UiCaption,
+                    align: TextAlign::Center,
+                    color: Rgba::new(0x64, 0x74, 0x8B, 0xFF),
+                });
+                texts.push(TextRun {
+                    x: nl.x,
+                    y: nl.y,
+                    width: nl.width as i32,
+                    height: nl.height as i32,
+                    text: "›".into(),
+                    style: TextStyle::UiSemibold,
+                    align: TextAlign::Center,
+                    color: TOOLBAR_ICON,
+                });
+            }
+
+            let box_l = to_local(qr_menu.preview_box);
+            let txt_l = to_local(qr_menu.preview_text);
+            surface.fill_rounded_rect(box_l, 7.0 * scale, Rgba::new(0xF8, 0xFA, 0xFC, 0xFF));
+            surface.stroke_rounded_rect(box_l, 7.0 * scale, 1.0, Rgba::new(0xE2, 0xE8, 0xF0, 0xFF));
+            let preview = truncate_single_line(
+                &qr.text,
+                (txt_l.width as f32 - 2.0).max(24.0),
+                TextStyle::UiCaption,
+                scale,
+            );
+            texts.push(TextRun {
+                x: txt_l.x,
+                y: txt_l.y,
+                width: txt_l.width as i32,
+                height: txt_l.height as i32,
+                text: preview,
+                style: TextStyle::UiCaption,
+                align: TextAlign::Left,
+                color: Rgba::new(0x33, 0x41, 0x55, 0xFF),
+            });
+
+            let row_r = 7.0 * scale;
+            let icon_off_x = 17.0 * scale;
+            let label_off_x = (33.0 * scale).round() as i32;
+
+            // 操作行 1：复制链接 / 复制内容
+            let copy_l = to_local(qr_menu.copy_rect);
+            let copy_hov = session.hovered_action == Some(ToolbarAction::QrCopy);
+            if session.qr_copied {
+                surface.fill_rounded_rect(copy_l, row_r, SUCCESS_SOFT);
+            } else if copy_hov {
+                surface.fill_rounded_rect(copy_l, row_r, TOOLBAR_HOVER);
+            }
+            let copy_icx = copy_l.x as f32 + icon_off_x;
+            let copy_icy = copy_l.y as f32 + copy_l.height as f32 * 0.5;
+            if session.qr_copied {
+                draw_checkmark_icon(surface, copy_icx, copy_icy, 14.0 * scale, SUCCESS_GREEN);
+            } else {
+                draw_toolbar_icon(
+                    surface,
+                    ToolbarAction::Copy,
+                    copy_icx,
+                    copy_icy,
+                    scale * 0.96,
+                    TOOLBAR_ICON,
+                );
+            }
+            let (copy_text, copy_fg, copy_style) = if session.qr_copied {
+                ("已复制", SUCCESS_GREEN, TextStyle::UiSemibold)
+            } else if qr.is_url {
+                ("复制链接", TOOLBAR_ICON, TextStyle::UiRegular)
+            } else {
+                ("复制内容", TOOLBAR_ICON, TextStyle::UiRegular)
+            };
+            texts.push(TextRun {
+                x: copy_l.x + label_off_x,
+                y: copy_l.y,
+                width: (copy_l.width as i32 - label_off_x - (8.0 * scale).round() as i32).max(40),
+                height: copy_l.height as i32,
+                text: copy_text.into(),
+                style: copy_style,
+                align: TextAlign::Left,
+                color: copy_fg,
+            });
+
+            // 操作行 2：打开链接（仅安全 http/https 链接显示）
+            if let Some(open_r) = qr_menu.open_rect {
+                let open_l = to_local(open_r);
+                let open_hov = session.hovered_action == Some(ToolbarAction::QrOpenUrl);
+                if open_hov {
+                    surface.fill_rounded_rect(open_l, row_r, TOOLBAR_ACTIVE);
+                }
+                draw_external_link_icon(
+                    surface,
+                    open_l.x as f32 + icon_off_x,
+                    open_l.y as f32 + open_l.height as f32 * 0.5,
+                    16.0 * scale,
+                    ACCENT,
+                );
+                texts.push(TextRun {
+                    x: open_l.x + label_off_x,
+                    y: open_l.y,
+                    width: (open_l.width as i32 - label_off_x - (8.0 * scale).round() as i32)
+                        .max(40),
+                    height: open_l.height as i32,
+                    text: "打开链接".into(),
+                    style: TextStyle::UiRegular,
+                    align: TextAlign::Left,
+                    color: ACCENT,
+                });
+            }
+        }
+        return;
+    }
+
     if let Some((action, btn_local)) = hovered_btn {
         let (label, keys) = action.tooltip_parts();
         if !label.is_empty() {
@@ -599,6 +819,26 @@ pub(super) fn draw_toolbar(
             draw_tooltip_card(surface, tip_rect, label, keys, scale, true, texts);
         }
     }
+}
+
+fn truncate_single_line(text: &str, max_width: f32, style: TextStyle, scale: f32) -> String {
+    let single = text.replace(['\r', '\n', '\t'], " ");
+    if measure_text_width(&single, style, scale) <= max_width {
+        return single;
+    }
+    let ellipsis = "…";
+    let ell_w = measure_text_width(ellipsis, style, scale);
+    let budget = (max_width - ell_w).max(0.0);
+    let mut out = String::new();
+    for ch in single.chars() {
+        out.push(ch);
+        if measure_text_width(&out, style, scale) > budget {
+            out.pop();
+            break;
+        }
+    }
+    out.push('…');
+    out
 }
 
 pub(super) fn draw_style_bar(
