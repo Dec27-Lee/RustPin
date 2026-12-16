@@ -408,6 +408,8 @@ pub struct CaptureSession {
     pub snap_window_only: bool,
     pub show_guide_enabled: bool,
     pub show_ruler: bool,
+    /// 一键框选直拷模式（默认 F4 触发）：框选/点选完区域立即复制到剪贴板并关闭，不弹出任何工具栏。
+    pub quick_copy_mode: bool,
     pub last_selection: Option<PhysicalRect>,
     pub snap_level: usize,
     pub hovered_snap: Option<PhysicalRect>,
@@ -459,6 +461,7 @@ impl CaptureSession {
             snap_window_only: false,
             show_guide_enabled: true,
             show_ruler: false,
+            quick_copy_mode: false,
             last_selection: None,
             snap_level: 0,
             hovered_snap: None,
@@ -774,6 +777,15 @@ impl CaptureSession {
         let next = (self.qr_index as isize + delta).rem_euclid(len as isize) as usize;
         self.qr_index = next;
         self.qr_copied = false;
+    }
+
+    /// 一键框选直拷模式下，一旦选区确定立即产出复制结果（不展示工具栏与样式条）。
+    pub fn finish_quick_copy_if_ready(&self) -> Option<CaptureOutcome> {
+        if self.quick_copy_mode {
+            self.selection.map(CaptureOutcome::CopyImage)
+        } else {
+            None
+        }
     }
 
     /// 立即按上次选区执行一次快速复制截图。
@@ -2832,5 +2844,27 @@ mod tests {
         );
         assert!(s.size_editor.is_none());
         assert_eq!(s.selection, Some(PhysicalRect::new(200, 180, 500, 280)));
+    }
+
+    #[test]
+    fn quick_copy_mode_hides_toolbar_and_finishes_on_region_selection() {
+        let mut s = test_session();
+        s.quick_copy_mode = true;
+
+        // 拖拽框选一段区域
+        s.on_left_down(PhysicalPoint::new(100, 120));
+        s.on_mouse_move(PhysicalPoint::new(420, 360));
+        s.on_left_up(PhysicalPoint::new(420, 360));
+
+        // 直拷模式下绝不展示主工具栏、样式条与尺寸编辑徽标
+        assert!(s.toolbar_layout().is_none());
+        assert!(s.style_bar_layout().is_none());
+        assert!(s.hit_size_badge(PhysicalPoint::new(110, 96)).is_none());
+        assert_eq!(
+            s.finish_quick_copy_if_ready(),
+            Some(CaptureOutcome::CopyImage(PhysicalRect::new(
+                100, 120, 320, 240
+            )))
+        );
     }
 }

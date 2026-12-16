@@ -22,6 +22,9 @@ use super::{
 impl CaptureSession {
     /// 选区完成后在选区下方生成主白色图标工具栏，触底时自动上翻；箭头/文本槽位附带 PixPin 风格下拉切换。
     pub fn toolbar_layout(&self) -> Option<ToolbarLayout> {
+        if self.quick_copy_mode {
+            return None;
+        }
         if !matches!(
             self.drag,
             DragMode::Idle
@@ -1296,7 +1299,8 @@ impl CaptureSession {
 
     /// 判断光标是否命中选区左上角「宽 × 高」尺寸徽标，命中时返回该徽标的全局矩形（用于点击展开内联编辑条）。
     pub fn hit_size_badge(&self, pt: PhysicalPoint) -> Option<PhysicalRect> {
-        if self.pin_image_bounds.is_some()
+        if self.quick_copy_mode
+            || self.pin_image_bounds.is_some()
             || self.drag != DragMode::Idle
             || self.color_picker.is_some()
         {

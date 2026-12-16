@@ -991,9 +991,15 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     }
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::QuickCopy,
-        label: "一键截图到剪贴板".into(),
+        label: "一键框选复制到剪贴板".into(),
         display: if cfg.hotkey_quick_copy.is_empty() {
-            "未设置（点击录制）".into()
+            format!(
+                "默认 ({})",
+                view.active_hotkeys
+                    .quick_copy
+                    .as_deref()
+                    .unwrap_or("未绑定")
+            )
         } else {
             view.active_hotkeys
                 .quick_copy
@@ -1001,7 +1007,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
                 .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_quick_copy))
         },
         action_id: ControlId::ResetHotkey(HotkeyTarget::QuickCopy),
-        action_label: "清除",
+        action_label: "默认",
         action_enabled: !cfg.hotkey_quick_copy.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {

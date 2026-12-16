@@ -43,10 +43,10 @@ use rustpin_platform::{
 };
 use tracing::{error, info, warn};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
     SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -74,6 +74,7 @@ struct AppController {
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
+    overlay_quick_copy: bool,
     editing_pin: Option<HWND>,
     config: AppConfig,
     history: HistoryStore,
@@ -195,14 +196,11 @@ impl AppController {
         self.capture_extra_hotkeys = extra_regs;
         any_conflict |= extra_conflict;
 
-        if !self.config.hotkey_quick_copy.trim().is_empty() {
-            match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy)
-            {
-                Ok(reg) => self.quick_copy_hotkey = Some(reg),
-                Err(err) => {
-                    warn!("failed to bind quick-copy hotkey: {err}");
-                    any_conflict = true;
-                }
+        match HotKeyRegistration::register_quick_copy(self.hwnd, &self.config.hotkey_quick_copy) {
+            Ok(reg) => self.quick_copy_hotkey = Some(reg),
+            Err(err) => {
+                warn!("failed to bind quick-copy hotkey: {err}");
+                any_conflict = true;
             }
         }
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
@@ -292,69 +290,21 @@ impl AppController {
         }
     }
 
-    /// 一键截图到剪贴板：若当前正处于截图蒙层中，直接将当前选区/悬停区域复制到剪贴板；
-    /// 否则直接截取当前鼠标所在显示器画面并写入剪贴板。
-    fn quick_copy_screen_to_clipboard(&mut self) {
+    /// 一键框选复制到剪贴板：若当前正处于截图蒙层中，直接将当前选区/悬停区域复制到剪贴板；
+    /// 否则进入直拷选区蒙层，框选/点选松手后立即复制到剪贴板且不弹出工具栏。
+    fn trigger_quick_copy_capture(&mut self) {
         if let Some(overlay) = &self.overlay {
             let _ = overlay.confirm_copy();
             return;
         }
-        let monitors = match enumerate_monitors() {
-            Ok(m) if !m.is_empty() => m,
-            Ok(_) => {
-                warn!("no display monitors detected for quick copy");
-                return;
-            }
-            Err(err) => {
-                error!("monitor enumeration failed for quick copy: {err}");
-                return;
-            }
-        };
-
-        let mut cursor = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut cursor) };
-        let cursor_pt = PhysicalPoint::new(cursor.x, cursor.y);
-        let target_rect = monitors
-            .iter()
-            .find(|m| m.bounds.contains(cursor_pt))
-            .or_else(|| monitors.iter().find(|m| m.is_primary))
-            .unwrap_or(&monitors[0])
-            .bounds;
-
-        let snapshot = match capture_desktop(&monitors) {
-            Ok(frame) => frame,
-            Err(err) => {
-                error!("desktop capture failed for quick copy: {err}");
-                return;
-            }
-        };
-        let Some(frame) = capture_image(snapshot, target_rect) else {
-            return;
-        };
-
-        match write_image_to_clipboard(&frame) {
-            Ok(()) => {
-                self.archive_capture(&frame, "quick_copy", true);
-                toast::show_pill_toast(format!(
-                    "已一键截图到剪贴板 · {} × {}",
-                    frame.width(),
-                    frame.height()
-                ));
-                info!(
-                    width = frame.width(),
-                    height = frame.height(),
-                    "quick-copied active monitor to clipboard"
-                );
-            }
-            Err(err) => {
-                error!("failed to copy quick screenshot to clipboard: {err}");
-                toast::show_pill_toast("写入剪贴板失败".into());
-            }
-        }
-        memory::reclaim_after_transient_close();
+        self.start_capture_with_mode(true);
     }
 
     fn start_capture(&mut self) {
+        self.start_capture_with_mode(false);
+    }
+
+    fn start_capture_with_mode(&mut self, quick_copy_mode: bool) {
         if self.overlay.is_some() {
             return;
         }
@@ -390,6 +340,7 @@ impl AppController {
             OverlayOptions {
                 show_shortcut_guide: self.config.show_shortcut_guide,
                 default_window_snap: self.config.default_window_snap,
+                quick_copy_mode,
                 last_selection: self.config.last_selection,
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
@@ -398,10 +349,11 @@ impl AppController {
         ) {
             Ok(overlay) => {
                 self.editing_pin = None;
+                self.overlay_quick_copy = quick_copy_mode;
                 self.overlay = Some(overlay);
                 info!(
                     elapsed_ms = started.elapsed().as_millis(),
-                    "capture overlay ready"
+                    quick_copy_mode, "capture overlay ready"
                 );
             }
             Err(err) => error!("failed to open capture overlays: {err}"),
@@ -455,6 +407,7 @@ impl AppController {
             OverlayOptions {
                 show_shortcut_guide: false,
                 default_window_snap: true,
+                quick_copy_mode: false,
                 last_selection: self.config.last_selection,
                 initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
@@ -463,6 +416,7 @@ impl AppController {
         ) {
             Ok(overlay) => {
                 self.editing_pin = Some(pin_hwnd);
+                self.overlay_quick_copy = false;
                 self.overlay = Some(overlay);
                 info!("opened vector annotation editor for pinned image");
             }
@@ -475,6 +429,8 @@ impl AppController {
             return;
         };
         let editing_pin = self.editing_pin.take();
+        let quick_copy = self.overlay_quick_copy;
+        self.overlay_quick_copy = false;
 
         // 先销毁所有全屏置顶 Overlay，再持久化标注样式偏好并执行剪贴板/保存/贴图动作。
         let (snapshot, outcome, next_prefs) = overlay.take_result();
@@ -485,7 +441,7 @@ impl AppController {
             }
         }
         if let Some(outcome) = outcome {
-            self.handle_capture_outcome(snapshot, outcome, editing_pin);
+            self.handle_capture_outcome(snapshot, outcome, editing_pin, quick_copy);
         }
         memory::reclaim_with_overlay_state(false);
     }
@@ -495,6 +451,7 @@ impl AppController {
         snapshot: CapturedFrame,
         outcome: CaptureOutcome,
         editing_pin: Option<HWND>,
+        quick_copy: bool,
     ) {
         match outcome {
             CaptureOutcome::Cancelled => info!("capture cancelled"),
@@ -520,12 +477,27 @@ impl AppController {
                 };
                 self.archive_capture(&cropped, "复制", true);
                 match write_image_to_clipboard(&cropped) {
-                    Ok(()) => info!(
-                        width = cropped.width(),
-                        height = cropped.height(),
-                        "copied screenshot to clipboard"
-                    ),
-                    Err(err) => error!("clipboard write failed: {err}"),
+                    Ok(()) => {
+                        if quick_copy {
+                            toast::show_pill_toast(format!(
+                                "已复制到剪贴板 · {} × {}",
+                                cropped.width(),
+                                cropped.height()
+                            ));
+                        }
+                        info!(
+                            width = cropped.width(),
+                            height = cropped.height(),
+                            quick_copy,
+                            "copied screenshot to clipboard"
+                        );
+                    }
+                    Err(err) => {
+                        error!("clipboard write failed: {err}");
+                        if quick_copy {
+                            toast::show_pill_toast("写入剪贴板失败".into());
+                        }
+                    }
                 }
             }
             CaptureOutcome::SaveImage(rect) => {
@@ -660,11 +632,8 @@ fn run_app() -> Result<(), PlatformError> {
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
     let (capture_extra_hotkeys, _) =
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
-    let quick_copy_hotkey = if config.hotkey_quick_copy.trim().is_empty() {
-        None
-    } else {
-        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok()
-    };
+    let quick_copy_hotkey =
+        HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok();
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
@@ -689,6 +658,7 @@ fn run_app() -> Result<(), PlatformError> {
         pin_hotkey,
         toggle_pins_hotkey,
         overlay: None,
+        overlay_quick_copy: false,
         editing_pin: None,
         config,
         history: HistoryStore::open_default(),
@@ -750,7 +720,7 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             match wparam.0 as i32 {
                 id if is_capture_hotkey_id(id) => controller.borrow_mut().start_capture(),
-                HOTKEY_QUICK_COPY_ID => controller.borrow_mut().quick_copy_screen_to_clipboard(),
+                HOTKEY_QUICK_COPY_ID => controller.borrow_mut().trigger_quick_copy_capture(),
                 HOTKEY_PIN_ID => {
                     if let Err(err) = crate::pin::pin_from_clipboard() {
                         error!("failed to pin clipboard: {err}");

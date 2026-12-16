@@ -15,7 +15,7 @@ pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
 pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
-pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "";
+pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "F4";
 pub const DEFAULT_PIN_HOTKEY: &str = "F3";
 pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
 
@@ -243,13 +243,14 @@ impl HotKeyRegistration {
         Self::register_spec(hwnd, HOTKEY_CAPTURE_EXTRA_BASE_ID + index as i32, spec)
     }
 
-    /// 注册全局一键截图到剪贴板快捷键（默认不绑定，仅在用户主动设置后注册）。
+    /// 注册全局一键选区复制到剪贴板快捷键（默认 `F4` 或用户自定义快捷键）。
     pub fn register_quick_copy(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        let target = preferred.trim();
-        if target.is_empty() {
-            return Err(PlatformError::HotkeyRegistrationFailed);
-        }
-        Self::register_spec(hwnd, HOTKEY_QUICK_COPY_ID, target)
+        Self::register_single(
+            hwnd,
+            HOTKEY_QUICK_COPY_ID,
+            preferred,
+            DEFAULT_QUICK_COPY_HOTKEY,
+        )
     }
 
     /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
@@ -353,7 +354,8 @@ mod tests {
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0)
         );
 
-        assert!(DEFAULT_QUICK_COPY_HOTKEY.is_empty());
+        assert_eq!(DEFAULT_QUICK_COPY_HOTKEY, "F4");
+        assert_eq!(parse_hotkey(DEFAULT_QUICK_COPY_HOTKEY).unwrap().label, "F4");
         assert_eq!(parse_hotkey("Ctrl+~").unwrap().label, "Ctrl+~");
 
         // 支持 F13~F24、数字小键盘、Home/End/PageUp/PageDown/ScrollLock 单键绑定

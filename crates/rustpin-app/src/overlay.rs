@@ -254,7 +254,7 @@ impl SharedState {
     fn schedule_qr_scan(&mut self) {
         self.qr_epoch = self.qr_epoch.wrapping_add(1);
         self.session.clear_qr();
-        if self.pin_viewport.is_some() || self.windows.is_empty() {
+        if self.session.quick_copy_mode || self.pin_viewport.is_some() || self.windows.is_empty() {
             return;
         }
         let Some(sel) = self.session.selection else {
@@ -332,6 +332,7 @@ impl OverlayInner {
 pub struct OverlayOptions {
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
+    pub quick_copy_mode: bool,
     pub last_selection: Option<PhysicalRect>,
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
@@ -374,6 +375,7 @@ impl ActiveOverlay {
             options.default_window_snap,
             options.last_selection,
         );
+        session.quick_copy_mode = options.quick_copy_mode;
         session.apply_annotation_prefs(&options.annotation_prefs);
         if let Some(sel) = options.initial_selection {
             session.selection = Some(sel);
@@ -864,6 +866,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             let prev_drag = shared.session.drag;
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
             shared.session.on_left_up(pt);
+            if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+                shared.finish(outcome);
+                return LRESULT(0);
+            }
             if matches!(
                 prev_drag,
                 DragMode::Creating { .. } | DragMode::Moving { .. } | DragMode::Resizing { .. }
@@ -1413,6 +1419,10 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
         }
         x if x == b'A' as u16 && ctrl_down => {
             shared.session.select_all();
+            if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+                shared.finish(outcome);
+                return;
+            }
             shared.schedule_qr_scan();
             shared.invalidate_all();
         }
@@ -1422,6 +1432,10 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                     shared.finish(outcome);
                 }
             } else if shared.session.restore_last_selection().is_some() {
+                if let Some(outcome) = shared.session.finish_quick_copy_if_ready() {
+                    shared.finish(outcome);
+                    return;
+                }
                 shared.schedule_qr_scan();
                 shared.invalidate_all();
             }
