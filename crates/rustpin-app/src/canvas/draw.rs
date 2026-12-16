@@ -284,7 +284,7 @@ fn rotate_mask_bilinear(
 
 /// 在目标选区（或导出全图）内按交错砖墙网格高效绘制倾斜平铺水印。
 #[allow(clippy::too_many_arguments)]
-fn draw_watermark_tile(
+pub(super) fn draw_watermark_tile(
     text: &str,
     color: Rgba,
     font_size: u32,
@@ -1137,7 +1137,7 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_mosaic_annotation(
+pub(super) fn draw_mosaic_annotation(
     mode: StrokeMode,
     rect: PhysicalRect,
     points: &[PhysicalPoint],

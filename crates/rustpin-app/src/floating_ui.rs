@@ -633,9 +633,28 @@ pub(crate) fn apply_rounded_window_region(hwnd: HWND, width: i32, height: i32, r
     }
 }
 
-/// 获取指定窗口当前所在显示器的 DPI 缩放倍率（1.0 ~ 3.0）。
+/// 获取指定窗口当前所在显示器的真实物理 DPI 缩放倍率（1.0 ~ 3.0）。
+/// 优先通过 `user32!GetDpiForWindow`（Per-Monitor V2）查询，兼容旧系统回退至 `GetDeviceCaps(LOGPIXELSX)`。
 pub(crate) fn window_scale_factor(hwnd: HWND) -> f32 {
+    type FnGetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
     unsafe {
+        if !hwnd.0.is_null() {
+            static GET_DPI_FOR_WINDOW: OnceLock<Option<FnGetDpiForWindow>> = OnceLock::new();
+            let func = *GET_DPI_FOR_WINDOW.get_or_init(|| {
+                let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+                let proc = GetProcAddress(user32, s!("GetDpiForWindow"))?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FnGetDpiForWindow,
+                >(proc))
+            });
+            if let Some(get_dpi) = func {
+                let dpi = get_dpi(hwnd);
+                if dpi >= 96 {
+                    return (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                }
+            }
+        }
         let hdc = GetDC(hwnd);
         if hdc.is_invalid() {
             return 1.0;

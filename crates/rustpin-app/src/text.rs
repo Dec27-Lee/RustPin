@@ -13,14 +13,17 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWriteCreateFactory, IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat,
+    IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
+    DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
@@ -28,11 +31,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GetCurrentObject, GetObjectW, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY,
-    BACKGROUND_MODE, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OBJ_BITMAP,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    GetCurrentObject, GetObjectW, SelectObject, SetBkMode, SetTextColor, BACKGROUND_MODE, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OBJ_BITMAP, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 
 use crate::theme::{
@@ -86,50 +89,51 @@ impl TextStyle {
     #[inline]
     fn spec(self, scale: f32) -> (&'static str, f32, DWRITE_FONT_WEIGHT) {
         let s = scale.clamp(1.0, 3.0);
+        // 像素取整字号，确保微软雅黑在 100%/125%/150% DPI 下横竖笔画严格对齐物理像素网格。
         match self {
             Self::UiTitle => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_TITLE * s).max(10.0),
+                (FONT_SIZE_UI_TITLE * s).round().max(11.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
             ),
             Self::UiBody => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_BODY * s).max(10.0),
+                (FONT_SIZE_UI_BODY * s).round().max(11.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::UiBodySemibold => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_BODY * s).max(10.0),
+                (FONT_SIZE_UI_BODY * s).round().max(11.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
             ),
             Self::UiRegular => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_REGULAR * s).max(10.0),
+                (FONT_SIZE_UI_REGULAR * s).round().max(10.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::UiSemibold => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_SEMIBOLD * s).max(10.0),
+                (FONT_SIZE_UI_SEMIBOLD * s).round().max(10.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
             ),
             Self::UiValue => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_VALUE * s).max(10.0),
+                (FONT_SIZE_UI_VALUE * s).round().max(11.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
             ),
             Self::UiCaption => (
                 FONT_UI_FAMILY,
-                (FONT_SIZE_UI_CAPTION * s).max(9.5),
+                (FONT_SIZE_UI_CAPTION * s).round().max(10.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::MonoSemibold => (
                 FONT_MONO_FAMILY,
-                (FONT_SIZE_MONO_SEMIBOLD * s).max(10.0),
+                (FONT_SIZE_MONO_SEMIBOLD * s).round().max(10.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
             ),
             Self::MonoRegular => (
                 FONT_MONO_FAMILY,
-                (FONT_SIZE_MONO_REGULAR * s).max(9.5),
+                (FONT_SIZE_MONO_REGULAR * s).round().max(10.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
         }
@@ -167,10 +171,19 @@ pub struct TextRun {
 }
 
 struct DwriteEngine {
-    _d2d: ID2D1Factory,
+    d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     dc_rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// 不透明桌面 UI（设置中心/工具栏/历史/提示）专用的原生 ClearType 渲染参数：
+    /// 保留水平 3× 子像素清晰度与纵向像素网格对齐，消除 100%~150% DPI 下中文横画发糊问题。
+    ui_params: Option<IDWriteRenderingParams>,
+    /// 导出画布文字（中小字号）专用的无彩边灰度清晰参数（纵向网格对齐，适合任意底色与缩放）。
+    canvas_text_crisp: Option<IDWriteRenderingParams>,
+    /// 导出画布文字（大字号）专用的二维对称平滑灰度参数。
+    canvas_text_smooth: Option<IDWriteRenderingParams>,
+    /// 离屏线性 Alpha 遮罩参数（gamma=1.0 避免与软件混合产生双重伽马发胖毛边）。
+    mask_params: Option<IDWriteRenderingParams>,
     measure_formats: HashMap<(TextStyle, u16), IDWriteTextFormat>,
     width_cache: HashMap<(TextStyle, u16, String), f32>,
     caret_offset_cache: HashMap<(i32, bool, bool), (i32, i32)>,
@@ -194,17 +207,70 @@ impl DwriteEngine {
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let dc_rt = d2d.CreateDCRenderTarget(&props).ok()?;
-            dc_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            // 对称二维灰度抗锯齿 + 合理伽马与增强对比度：深色玻璃卡片与白底卡片均清晰柔和、无 RGB 彩边。
-            if let Ok(params) = dwrite.CreateCustomRenderingParams(
-                1.8,
-                0.5,
-                0.0,
-                DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-            ) {
-                dc_rt.SetTextRenderingParams(&params);
-            }
+
+            // 优先继承系统 ClearType 校准参数（与 Windows 11 原生设置 / PixPin 一致）；
+            // 若系统参数获取失败，回退至标准 RGB ClearType + DEFAULT 网格对齐模式。
+            let ui_params = dwrite
+                .CreateRenderingParams()
+                .ok()
+                .and_then(|sys| {
+                    let gamma = sys.GetGamma().clamp(1.6, 2.2);
+                    let contrast = sys.GetEnhancedContrast().clamp(0.4, 0.8);
+                    let ct = sys.GetClearTypeLevel().clamp(0.8, 1.0);
+                    let geom = if sys.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_FLAT {
+                        DWRITE_PIXEL_GEOMETRY_RGB
+                    } else {
+                        sys.GetPixelGeometry()
+                    };
+                    dwrite
+                        .CreateCustomRenderingParams(
+                            gamma,
+                            contrast,
+                            ct,
+                            geom,
+                            DWRITE_RENDERING_MODE_DEFAULT,
+                        )
+                        .ok()
+                })
+                .or_else(|| {
+                    dwrite
+                        .CreateCustomRenderingParams(
+                            1.8,
+                            0.5,
+                            1.0,
+                            DWRITE_PIXEL_GEOMETRY_RGB,
+                            DWRITE_RENDERING_MODE_DEFAULT,
+                        )
+                        .ok()
+                });
+            let canvas_text_crisp = dwrite
+                .CreateCustomRenderingParams(
+                    1.8,
+                    0.35,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_FLAT,
+                    DWRITE_RENDERING_MODE_NATURAL,
+                )
+                .ok();
+            let canvas_text_smooth = dwrite
+                .CreateCustomRenderingParams(
+                    1.8,
+                    0.25,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_FLAT,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                )
+                .ok();
+            let mask_params = dwrite
+                .CreateCustomRenderingParams(
+                    1.0,
+                    0.0,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_FLAT,
+                    DWRITE_RENDERING_MODE_NATURAL,
+                )
+                .ok();
+
             let brush = dc_rt
                 .CreateSolidColorBrush(
                     &D2D1_COLOR_F {
@@ -217,15 +283,50 @@ impl DwriteEngine {
                 )
                 .ok()?;
 
-            Some(Self {
-                _d2d: d2d,
+            let eng = Self {
+                d2d,
                 dwrite,
                 dc_rt,
                 brush,
+                ui_params,
+                canvas_text_crisp,
+                canvas_text_smooth,
+                mask_params,
                 measure_formats: HashMap::with_capacity(24),
                 width_cache: HashMap::with_capacity(256),
                 caret_offset_cache: HashMap::with_capacity(16),
-            })
+            };
+            eng.apply_ui_text_mode();
+            Some(eng)
+        }
+    }
+
+    unsafe fn apply_ui_text_mode(&self) {
+        self.dc_rt
+            .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        if let Some(params) = &self.ui_params {
+            self.dc_rt.SetTextRenderingParams(params);
+        }
+    }
+
+    unsafe fn apply_canvas_text_mode(&self, font_px: f32) {
+        self.dc_rt
+            .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let chosen = if font_px < 28.0 {
+            &self.canvas_text_crisp
+        } else {
+            &self.canvas_text_smooth
+        };
+        if let Some(params) = chosen {
+            self.dc_rt.SetTextRenderingParams(params);
+        }
+    }
+
+    unsafe fn apply_mask_text_mode(&self) {
+        self.dc_rt
+            .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        if let Some(params) = &self.mask_params {
+            self.dc_rt.SetTextRenderingParams(params);
         }
     }
 
@@ -339,6 +440,83 @@ pub fn release_dwrite_cache() {
     DWRITE_ENGINE.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    crate::canvas::release_d2d_cache();
+}
+
+/// 供矢量标注画布复用的线程级 Direct2D / DirectWrite 上下文入口（自动恢复 UI ClearType 状态）。
+pub(crate) fn with_canvas_d2d<R>(
+    f: impl FnOnce(
+        &ID2D1Factory,
+        &IDWriteFactory,
+        &ID2D1DCRenderTarget,
+        &ID2D1SolidColorBrush,
+        &dyn Fn(f32),
+    ) -> R,
+) -> Option<R> {
+    with_dwrite(|eng| {
+        let set_text_mode = |font_px: f32| unsafe {
+            eng.apply_canvas_text_mode(font_px);
+        };
+        let out = f(
+            &eng.d2d,
+            &eng.dwrite,
+            &eng.dc_rt,
+            &eng.brush,
+            &set_text_mode,
+        );
+        unsafe {
+            eng.apply_ui_text_mode();
+        }
+        out
+    })
+}
+
+/// 为画布标注文字（文本/序号）创建单行 DirectWrite 文本布局及准确排版度量。
+pub(crate) fn create_canvas_text_layout(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+) -> Option<(IDWriteTextLayout, f32, f32, f32, f32)> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return None;
+    }
+    let wide_family: Vec<u16> = FONT_UI_FAMILY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let fmt = dwrite
+            .CreateTextFormat(
+                PCWSTR(wide_family.as_ptr()),
+                None,
+                if bold {
+                    DWRITE_FONT_WEIGHT_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                },
+                if italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_px.max(10.0),
+                w!("zh-CN"),
+            )
+            .ok()?;
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let layout = dwrite.CreateTextLayout(&wide, &fmt, 4096.0, 1024.0).ok()?;
+        let mut metrics = Default::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+        let text_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
+        let text_h = metrics.height;
+        Some((layout, metrics.left, metrics.top, text_w, text_h))
+    }
 }
 
 fn with_dwrite<R>(f: impl FnOnce(&mut DwriteEngine) -> R) -> Option<R> {
@@ -458,6 +636,7 @@ pub fn rasterize_text_mask(
             };
             let ok = eng.dc_rt.BindDC(dc, &subrect).is_ok();
             if ok {
+                eng.apply_mask_text_mode();
                 eng.dc_rt.BeginDraw();
                 eng.brush.SetColor(&D2D1_COLOR_F {
                     r: 1.0,
@@ -466,14 +645,14 @@ pub fn rasterize_text_mask(
                     a: 1.0,
                 });
                 let draw_x = if centered {
-                    ((w - text_w) as f32 * 0.5) - metrics.left
+                    (((w - text_w) as f32 * 0.5) - metrics.left).round()
                 } else {
-                    pad_left as f32 - metrics.left
+                    (pad_left as f32 - metrics.left).round()
                 };
                 let draw_y = if centered {
-                    ((h - text_h) as f32 * 0.5) - metrics.top
+                    (((h - text_h) as f32 * 0.5) - metrics.top).round()
                 } else {
-                    pad_top as f32 - metrics.top
+                    (pad_top as f32 - metrics.top).round()
                 };
                 eng.dc_rt.DrawTextLayout(
                     D2D_POINT_2F {
@@ -485,6 +664,7 @@ pub fn rasterize_text_mask(
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 let _ = eng.dc_rt.EndDraw(None, None);
+                eng.apply_ui_text_mode();
             }
 
             let mut mask = vec![0u8; (w * h) as usize];
@@ -636,6 +816,7 @@ pub fn draw_multiline_text(
         if eng.dc_rt.BindDC(hdc, &subrect).is_err() {
             return;
         }
+        eng.apply_ui_text_mode();
         eng.dc_rt.BeginDraw();
         eng.brush.SetColor(&rgba_to_d2d(color));
         let layout_rect = D2D_RECT_F {
@@ -805,6 +986,7 @@ impl FontSet {
                     if eng.dc_rt.BindDC(hdc, &subrect).is_err() {
                         continue;
                     }
+                    eng.apply_ui_text_mode();
                     eng.dc_rt.BeginDraw();
                     let mut current_color: Option<Rgba> = None;
                     for idx in indices {
@@ -923,7 +1105,7 @@ fn create_gdi_font(family: &str, pixel_height: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET.0 as u32,
             OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
-            ANTIALIASED_QUALITY.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(wide.as_ptr()),
         )
@@ -982,11 +1164,10 @@ mod tests {
             let mut lit = 0usize;
             let mut antialiased = 0usize;
             for &[b, g, r, _] in slice.as_chunks::<4>().0 {
-                assert_eq!(r, g, "grayscale DirectWrite must have no R-G color fringe");
-                assert_eq!(g, b, "grayscale DirectWrite must have no G-B color fringe");
-                if r > 0 {
+                let lum = (r as u32 + g as u32 * 2 + b as u32) >> 2;
+                if lum > 0 {
                     lit += 1;
-                    if r < 255 {
+                    if lum < 255 {
                         antialiased += 1;
                     }
                 }
@@ -997,7 +1178,7 @@ mod tests {
             );
             assert!(
                 antialiased > 40,
-                "rendered text should have smooth grayscale antialiasing"
+                "rendered text should have smooth ClearType / DirectWrite antialiasing"
             );
 
             SelectObject(dc, prev);

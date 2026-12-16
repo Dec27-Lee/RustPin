@@ -5,8 +5,10 @@
 //!   撤销/重做栈以及供增量渲染使用的内容指纹；
 //! - [draw]：负责所有矢量几何、虚线相位、高斯模糊/马赛克、DirectWrite 文字描边及双线性旋转水印的软件光栅化。
 
+mod d2d;
 mod draw;
 
+pub use d2d::release_d2d_cache;
 pub use draw::{
     dist_to_quad_bezier, quad_bezier_midpoint, quad_control_from_midpoint, snap_45_degrees,
 };
@@ -1699,6 +1701,7 @@ impl AnnotationCanvas {
     }
 
     /// 将全部已提交与正在绘制的标注渲染到目标 BGRA 像素缓冲区。
+    /// 优先使用 Direct2D 高精度解析抗锯齿与 DirectWrite 原生矢量文字合成，极端环境自动回退软件渲染。
     pub fn render_onto(
         &self,
         bgra: &mut [u8],
@@ -1708,6 +1711,9 @@ impl AnnotationCanvas {
         clip: Option<PhysicalRect>,
         watermark_origin: Option<PhysicalPoint>,
     ) {
+        if d2d::render_canvas_d2d(self, bgra, width, height, origin, clip, watermark_origin) {
+            return;
+        }
         for item in self.items.iter().chain(self.draft.iter()) {
             draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
         }
