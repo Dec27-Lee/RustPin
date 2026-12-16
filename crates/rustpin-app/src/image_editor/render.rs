@@ -14,11 +14,12 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 
-use crate::canvas::{MosaicEffect, ShapeKind, ToolKind};
+use crate::canvas::{MosaicEffect, ShapeKind, StrokeMode, ToolKind};
 use crate::floating_ui::{draw_tooltip_card, measure_tooltip, toolbar_icon_color};
 use crate::icons::{
-    draw_app_icon, draw_crop_icon, draw_minimize_icon, draw_redo_icon, draw_shape_ellipse_icon,
-    draw_shape_rect_icon, draw_strip_cut_icon, draw_text_bold_icon, draw_toolbar_icon_sized,
+    draw_app_icon, draw_crop_icon, draw_minimize_icon, draw_mode_brush_icon, draw_mode_rect_icon,
+    draw_redo_icon, draw_shape_ellipse_icon, draw_shape_rect_icon, draw_strip_cut_icon,
+    draw_text_bold_icon, draw_toolbar_icon_sized,
 };
 use crate::render::Surface;
 use crate::session::ToolbarAction;
@@ -54,6 +55,8 @@ pub enum EditorControl {
     StyleShapeRect,
     StyleShapeEllipse,
     StyleShapeFilled,
+    StyleMosaicRect,
+    StyleMosaicBrush,
     StyleMosaicPixelate,
     StyleMosaicBlur,
     StyleTextBold,
@@ -95,6 +98,8 @@ impl EditorControl {
             Self::StyleShapeRect => Some(("矩形", &[])),
             Self::StyleShapeEllipse => Some(("椭圆", &[])),
             Self::StyleShapeFilled => Some(("切换填充 / 描边", &[])),
+            Self::StyleMosaicRect => Some(("框选拖拽打码", &[])),
+            Self::StyleMosaicBrush => Some(("画笔涂抹打码", &[])),
             Self::StyleMosaicPixelate => Some(("像素马赛克", &[])),
             Self::StyleMosaicBlur => Some(("高斯模糊", &[])),
             Self::StyleTextBold => Some(("加粗", &[])),
@@ -353,7 +358,7 @@ fn layout_annotation_style_bar(
     if kind == ToolKind::Shape {
         inner_w += btn * 3 + gap * 2 + div_w;
     } else if kind == ToolKind::Mosaic {
-        inner_w += (54.0 * s).round() as i32 * 2 + gap + div_w;
+        inner_w += btn * 2 + gap + div_w + (54.0 * s).round() as i32 * 2 + gap + div_w;
     } else if kind == ToolKind::Text {
         inner_w += btn + div_w;
     }
@@ -386,6 +391,17 @@ fn layout_annotation_style_bar(
         }
         cx = cx - gap + div_w;
     } else if kind == ToolKind::Mosaic {
+        for ctrl in [
+            EditorControl::StyleMosaicRect,
+            EditorControl::StyleMosaicBrush,
+        ] {
+            hits.push(ControlHit {
+                id: ctrl,
+                rect: PhysicalRect::new(cx, by, btn as u32, btn as u32),
+            });
+            cx += btn + gap;
+        }
+        cx = cx - gap + div_w;
         let seg_w = (54.0 * s).round() as i32;
         for ctrl in [
             EditorControl::StyleMosaicPixelate,
@@ -1919,6 +1935,16 @@ fn draw_annotation_style_bar(
                 } else {
                     surface.stroke_rounded_rect(sq, 2.5 * s, 1.5 * s, fg);
                 }
+            }
+            EditorControl::StyleMosaicRect => {
+                let active = doc.canvas.mosaic_mode == StrokeMode::Rect;
+                draw_small_btn_bg(surface, hit.rect, active, hov, btn_r);
+                draw_mode_rect_icon(surface, cx, cy, s * 0.85, toolbar_icon_color(active, false));
+            }
+            EditorControl::StyleMosaicBrush => {
+                let active = doc.canvas.mosaic_mode == StrokeMode::Brush;
+                draw_small_btn_bg(surface, hit.rect, active, hov, btn_r);
+                draw_mode_brush_icon(surface, cx, cy, s * 0.85, toolbar_icon_color(active, false));
             }
             EditorControl::StyleMosaicPixelate => {
                 let active = doc.canvas.mosaic_effect == MosaicEffect::Pixelate;

@@ -715,7 +715,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 IDC_HAND
             } else if shared.session.point_in_qr_bar(gp) {
                 IDC_ARROW
-            } else if let Some(hit) = shared.session.hit_active_shape(gp) {
+            } else if let Some(hit) = shared
+                .session
+                .hit_active_shape(gp)
+                .or_else(|| shared.session.hit_active_mosaic_rect(gp))
+            {
                 match hit {
                     ShapeHit::CornerRadius => IDC_HAND,
                     ShapeHit::Handle(h) => cursor_for_hit(HitTarget::Handle(h)),

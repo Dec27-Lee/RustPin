@@ -37,8 +37,9 @@ use self::overlays::{
     draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout, magnifier_panel_rect,
 };
 use self::toolbar::{
-    collect_active_shape_bounds, collect_polyline_handle_bounds, collect_style_bar_bounds,
-    collect_toolbar_bounds, draw_active_shape_handles, draw_style_bar, draw_toolbar,
+    collect_active_shape_bounds, collect_mosaic_rect_bounds, collect_polyline_handle_bounds,
+    collect_style_bar_bounds, collect_toolbar_bounds, draw_active_shape_handles, draw_style_bar,
+    draw_toolbar,
 };
 /// 预计算单块显示器的压暗底图，原始高亮像素直接从 `session.snapshot` 零拷贝读取，
 /// 兼顾高刷屏拖拽纯 memcpy 流畅度与较低截屏峰值内存（省去一整份全屏原图副本）。
@@ -124,6 +125,9 @@ enum LayerKey {
         corner_radius_bits: u32,
         dragging: bool,
         hovering_corner: bool,
+    },
+    MosaicRectHandles {
+        rect: PhysicalRect,
     },
     PolylineHandles {
         points: Vec<PhysicalPoint>,
@@ -387,6 +391,17 @@ pub fn render_monitor_incremental(
                     kind,
                     rect,
                     corner_radius,
+                    mb,
+                    scale,
+                    mon_local,
+                    &mut curr_rects[LAYER_SHAPE_HANDLES],
+                );
+            }
+        } else if let Some(mrect) = session.canvas.active_mosaic_rect() {
+            if mrect.intersect(&mb).is_some() {
+                curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::MosaicRectHandles { rect: mrect };
+                collect_mosaic_rect_bounds(
+                    mrect,
                     mb,
                     scale,
                     mon_local,
@@ -1342,6 +1357,27 @@ mod tests {
         session.clear_qr();
         assert_step(
             "qr-bar-dismissed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
+        // 5.9 马赛克框选拖拽实时虚线框线与二次调整控点增量渲染校验
+        let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Mosaic));
+        session.canvas.mosaic_mode = StrokeMode::Rect;
+        session.on_left_down(PhysicalPoint::new(360, 220));
+        session.on_mouse_move(PhysicalPoint::new(500, 310));
+        assert_step(
+            "mosaic-rect-draft-outline",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.on_left_up(PhysicalPoint::new(500, 310));
+        assert_step(
+            "mosaic-rect-active-handles",
             &session,
             &mut inc_buf,
             &mut ref_buf,

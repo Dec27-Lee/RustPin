@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
-use crate::canvas::{MosaicEffect, ShapeKind, ToolKind};
+use crate::canvas::{MosaicEffect, ShapeKind, StrokeMode, ToolKind};
 use crate::floating_ui::{
     apply_rounded_window_region, apply_window_app_icon, mouse_point, track_mouse_leave,
     window_scale_factor, WM_MOUSELEAVE,
@@ -445,6 +445,14 @@ fn handle_control_click(st: &mut EditorWinState, ctrl: EditorControl) -> Deferre
         }
         EditorControl::StyleShapeFilled => {
             st.doc.canvas.toggle_shape_filled();
+            DeferredAction::None
+        }
+        EditorControl::StyleMosaicRect => {
+            st.doc.canvas.mosaic_mode = StrokeMode::Rect;
+            DeferredAction::None
+        }
+        EditorControl::StyleMosaicBrush => {
+            st.doc.canvas.mosaic_mode = StrokeMode::Brush;
             DeferredAction::None
         }
         EditorControl::StyleMosaicPixelate => {

@@ -28,6 +28,8 @@ impl CaptureSession {
                 | DragMode::Drawing { .. }
                 | DragMode::MovingShape { .. }
                 | DragMode::ResizingShape { .. }
+                | DragMode::MovingMosaicRect { .. }
+                | DragMode::ResizingMosaicRect { .. }
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }

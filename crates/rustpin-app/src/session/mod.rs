@@ -11,7 +11,8 @@ use rustpin_core::{CapturedFrame, MonitorInfo, PhysicalPoint, PhysicalRect, Rgba
 use rustpin_platform::SnapWindow;
 
 use crate::canvas::{
-    AnnotationCanvas, ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, ToolKind,
+    AnnotationCanvas, ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode,
+    ToolKind,
 };
 use crate::color_picker::{ColorPickerState, PickerFocus, PickerHit};
 use crate::config::AnnotationPrefs;
@@ -117,6 +118,14 @@ pub enum DragMode {
         grab: PhysicalPoint,
     },
     ResizingShape {
+        handle: ResizeHandle,
+        origin: PhysicalRect,
+    },
+    MovingMosaicRect {
+        origin: PhysicalRect,
+        grab: PhysicalPoint,
+    },
+    ResizingMosaicRect {
         handle: ResizeHandle,
         origin: PhysicalRect,
     },
@@ -941,6 +950,8 @@ impl CaptureSession {
                 | DragMode::Drawing { .. }
                 | DragMode::MovingShape { .. }
                 | DragMode::ResizingShape { .. }
+                | DragMode::MovingMosaicRect { .. }
+                | DragMode::ResizingMosaicRect { .. }
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }
@@ -1084,6 +1095,22 @@ impl CaptureSession {
         rect.contains(pt).then_some(ShapeHit::Inside)
     }
 
+    /// 命中检测当前活动框选马赛克的 8 方向缩放控点或矩形内部移动区域。
+    pub fn hit_active_mosaic_rect(&self, pt: PhysicalPoint) -> Option<ShapeHit> {
+        if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
+            return None;
+        }
+        let rect = self.canvas.active_mosaic_rect()?;
+        for handle in ResizeHandle::ALL {
+            let hp = handle.position_on(rect);
+            if (pt.x - hp.x).abs() <= HANDLE_HIT_RADIUS && (pt.y - hp.y).abs() <= HANDLE_HIT_RADIUS
+            {
+                return Some(ShapeHit::Handle(handle));
+            }
+        }
+        rect.contains(pt).then_some(ShapeHit::Inside)
+    }
+
     /// 命中检测当前活动折线的顶点控点或线段主体（供二次拖拽微调折点/整体移动）。
     pub fn hit_active_polyline(&self, pt: PhysicalPoint) -> Option<PolylineHit> {
         if self.pin_image_bounds.is_some() && self.hit_test(pt) == HitTarget::Outside {
@@ -1131,6 +1158,36 @@ impl CaptureSession {
                     }
                     return;
                 }
+            }
+        }
+        if self.canvas.active_tool == Some(ToolKind::Mosaic)
+            && self.canvas.mosaic_mode == StrokeMode::Rect
+        {
+            if let Some(mosaic_rect) = self.canvas.active_mosaic_rect() {
+                if let Some(hit) = self.hit_active_mosaic_rect(pt) {
+                    match hit {
+                        ShapeHit::Handle(handle) => {
+                            self.drag = DragMode::ResizingMosaicRect {
+                                handle,
+                                origin: mosaic_rect,
+                            };
+                        }
+                        ShapeHit::Inside | ShapeHit::CornerRadius => {
+                            self.drag = DragMode::MovingMosaicRect {
+                                origin: mosaic_rect,
+                                grab: pt,
+                            };
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(mosaic_rect) = self.canvas.select_mosaic_rect_at(pt) {
+                self.drag = DragMode::MovingMosaicRect {
+                    origin: mosaic_rect,
+                    grab: pt,
+                };
+                return;
             }
         }
         if self.canvas.active_tool == Some(ToolKind::Polyline) && !self.canvas.is_drawing_polyline()
@@ -1287,6 +1344,21 @@ impl CaptureSession {
                     }
                 }
             }
+            DragMode::MovingMosaicRect { origin, grab } => {
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                let moved = origin
+                    .translated(pt.x - grab.x, pt.y - grab.y)
+                    .clamp_within(&clamp_bounds);
+                self.canvas.update_active_mosaic_rect(moved);
+            }
+            DragMode::ResizingMosaicRect { handle, origin } => {
+                let clamp_bounds = self.pin_image_bounds.or(self.selection).unwrap_or(bounds);
+                if let Some(resized) = resize_rect(origin, handle, pt).intersect(&clamp_bounds) {
+                    if resized.width >= 8 && resized.height >= 8 {
+                        self.canvas.update_active_mosaic_rect(resized);
+                    }
+                }
+            }
             DragMode::MovingPolylineVertex { index } => {
                 let clamp = self.selection.unwrap_or(bounds);
                 let mut target = PhysicalPoint::new(
@@ -1376,6 +1448,8 @@ impl CaptureSession {
             DragMode::Sliding(_)
                 | DragMode::MovingShape { .. }
                 | DragMode::ResizingShape { .. }
+                | DragMode::MovingMosaicRect { .. }
+                | DragMode::ResizingMosaicRect { .. }
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::MovingPolyline { .. }
                 | DragMode::MovingWatermark { .. }
@@ -2082,5 +2156,64 @@ mod tests {
         s.nudge(4, 0);
         assert!(s.qr_results.is_empty());
         assert!(s.qr_bar_layout().is_none());
+    }
+
+    #[test]
+    fn rect_mosaic_supports_drag_box_and_post_draw_reedit() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(100, 100, 500, 360));
+        s.canvas.select_tool(ToolKind::Mosaic);
+        s.canvas.mosaic_mode = StrokeMode::Rect;
+
+        // 绘制第一个框选马赛克
+        s.on_left_down(PhysicalPoint::new(140, 140));
+        s.on_mouse_move(PhysicalPoint::new(240, 220));
+        assert!(matches!(
+            s.canvas.draft,
+            Some(crate::canvas::Annotation::Mosaic {
+                mode: StrokeMode::Rect,
+                ..
+            })
+        ));
+        s.on_left_up(PhysicalPoint::new(240, 220));
+        assert_eq!(
+            s.canvas.active_mosaic_rect(),
+            Some(PhysicalRect::new(140, 140, 100, 80))
+        );
+
+        // 拖拽移动该框选马赛克
+        s.on_left_down(PhysicalPoint::new(180, 180));
+        s.on_mouse_move(PhysicalPoint::new(210, 200));
+        s.on_left_up(PhysicalPoint::new(210, 200));
+        assert_eq!(
+            s.canvas.active_mosaic_rect(),
+            Some(PhysicalRect::new(170, 160, 100, 80))
+        );
+
+        // 绘制第二个框选马赛克后再点选第一个，应重新激活第一个
+        s.on_left_down(PhysicalPoint::new(340, 260));
+        s.on_mouse_move(PhysicalPoint::new(460, 340));
+        s.on_left_up(PhysicalPoint::new(460, 340));
+        assert_eq!(
+            s.canvas.active_mosaic_rect(),
+            Some(PhysicalRect::new(340, 260, 120, 80))
+        );
+
+        s.on_left_down(PhysicalPoint::new(200, 190));
+        s.on_left_up(PhysicalPoint::new(200, 190));
+        assert_eq!(
+            s.canvas.active_mosaic_rect(),
+            Some(PhysicalRect::new(170, 160, 100, 80))
+        );
+
+        // 拖拽右下角控点缩放第一个框选马赛克
+        let br = ResizeHandle::BottomRight.position_on(s.canvas.active_mosaic_rect().unwrap());
+        s.on_left_down(br);
+        s.on_mouse_move(PhysicalPoint::new(br.x + 30, br.y + 20));
+        s.on_left_up(PhysicalPoint::new(br.x + 30, br.y + 20));
+        assert_eq!(
+            s.canvas.active_mosaic_rect(),
+            Some(PhysicalRect::new(170, 160, 130, 100))
+        );
     }
 }

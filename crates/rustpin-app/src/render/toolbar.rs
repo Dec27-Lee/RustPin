@@ -110,6 +110,79 @@ pub(super) fn collect_active_shape_bounds(
     }
 }
 
+pub(super) fn collect_mosaic_rect_bounds(
+    rect: PhysicalRect,
+    mb: PhysicalRect,
+    scale: f32,
+    mon_local: PhysicalRect,
+    out: &mut Vec<PhysicalRect>,
+) {
+    let lx = rect.x - mb.x;
+    let ly = rect.y - mb.y;
+    let lw = rect.width as i32;
+    let lh = rect.height as i32;
+    let t = (2.0 * scale).ceil().max(2.0) as i32;
+    // 4 条虚线框边条
+    push_clamped(
+        out,
+        PhysicalRect::new(
+            lx - t,
+            ly - t,
+            (lw + t * 2).max(0) as u32,
+            (t * 2 + 1) as u32,
+        ),
+        mon_local,
+    );
+    push_clamped(
+        out,
+        PhysicalRect::new(
+            lx - t,
+            ly + lh - t,
+            (lw + t * 2).max(0) as u32,
+            (t * 2 + 1) as u32,
+        ),
+        mon_local,
+    );
+    push_clamped(
+        out,
+        PhysicalRect::new(
+            lx - t,
+            ly - t,
+            (t * 2 + 1) as u32,
+            (lh + t * 2).max(0) as u32,
+        ),
+        mon_local,
+    );
+    push_clamped(
+        out,
+        PhysicalRect::new(
+            lx + lw - t,
+            ly - t,
+            (t * 2 + 1) as u32,
+            (lh + t * 2).max(0) as u32,
+        ),
+        mon_local,
+    );
+
+    let handle_sz = (7.2 * scale).round().max(6.0) as i32;
+    let half = handle_sz / 2;
+    let pad = 3;
+    let side = (handle_sz + pad * 2) as u32;
+    for handle in ResizeHandle::ALL {
+        let hp = handle.position_on(rect);
+        push_clamped(
+            out,
+            PhysicalRect::new(
+                hp.x - mb.x - half - pad,
+                hp.y - mb.y - half - pad,
+                side,
+                side,
+            ),
+            mon_local,
+        );
+    }
+}
+
 pub(super) fn collect_polyline_handle_bounds(
     points: &[PhysicalPoint],
     mb: PhysicalRect,
@@ -1519,6 +1592,27 @@ pub(super) fn draw_active_shape_handles(
     texts: &mut Vec<TextRun>,
 ) {
     let Some((kind, rect, corner_radius)) = session.canvas.active_shape() else {
+        if let Some(mrect) = session.canvas.active_mosaic_rect() {
+            if mrect.intersect(&mb).is_some() {
+                draw_dashed_rect_outline(surface, mrect, mb, scale, ACCENT);
+                let handle_sz = (7.2 * scale).round().max(6.0) as i32;
+                let half = handle_sz / 2;
+                let fill = Rgba::new(0xE8, 0xEC, 0xF3, 0xFF);
+                let stroke = (1.3 * scale).max(1.2);
+                for handle in ResizeHandle::ALL {
+                    let hp = handle.position_on(mrect);
+                    let hr = PhysicalRect::new(
+                        hp.x - mb.x - half,
+                        hp.y - mb.y - half,
+                        handle_sz as u32,
+                        handle_sz as u32,
+                    );
+                    surface.fill_rect(hr.x, hr.y, handle_sz, handle_sz, fill);
+                    surface.stroke_rounded_rect(hr, 1.0, stroke, ACCENT);
+                }
+            }
+            return;
+        }
         let poly_pts: Option<&[PhysicalPoint]> = session
             .canvas
             .polyline_draft
@@ -1606,6 +1700,41 @@ pub(super) fn draw_active_shape_handles(
                 });
             }
         }
+    }
+}
+
+fn draw_dashed_rect_outline(
+    surface: &mut Surface<'_>,
+    rect: PhysicalRect,
+    mb: PhysicalRect,
+    scale: f32,
+    color: Rgba,
+) {
+    let lx = rect.x - mb.x;
+    let ly = rect.y - mb.y;
+    let lw = rect.width as i32;
+    let lh = rect.height as i32;
+    if lw < 2 || lh < 2 {
+        return;
+    }
+    let thick = (1.4 * scale).round().max(1.0) as i32;
+    let dash = (6.0 * scale).round().max(4.0) as i32;
+    let gap = (4.0 * scale).round().max(3.0) as i32;
+    let step = dash + gap;
+
+    let mut x = 0;
+    while x < lw {
+        let len = dash.min(lw - x);
+        surface.fill_rect(lx + x, ly, len, thick, color);
+        surface.fill_rect(lx + x, ly + lh - thick, len, thick, color);
+        x += step;
+    }
+    let mut y = 0;
+    while y < lh {
+        let len = dash.min(lh - y);
+        surface.fill_rect(lx, ly + y, thick, len, color);
+        surface.fill_rect(lx + lw - thick, ly + y, thick, len, color);
+        y += step;
     }
 }
 

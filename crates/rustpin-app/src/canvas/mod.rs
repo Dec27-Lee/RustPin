@@ -802,6 +802,61 @@ impl AnnotationCanvas {
         }
     }
 
+    /// 返回当前活动矩形马赛克区域（用于绘制虚线框线与 8 点缩放控点）。
+    pub fn active_mosaic_rect(&self) -> Option<PhysicalRect> {
+        if self.active_tool != Some(ToolKind::Mosaic)
+            || self.mosaic_mode != StrokeMode::Rect
+            || self.draft.is_some()
+        {
+            return None;
+        }
+        match self.last_drawn_index.and_then(|i| self.items.get(i)) {
+            Some(Annotation::Mosaic {
+                mode: StrokeMode::Rect,
+                rect,
+                ..
+            }) => Some(*rect),
+            _ => None,
+        }
+    }
+
+    /// 点击已有框选马赛克区域时将其重新选中并同步样式条参数，便于二次移动或缩放打码区。
+    pub fn select_mosaic_rect_at(&mut self, pt: PhysicalPoint) -> Option<PhysicalRect> {
+        let idx = self.items.iter().rposition(|item| match item {
+            Annotation::Mosaic {
+                mode: StrokeMode::Rect,
+                rect,
+                ..
+            } => rect.contains(pt),
+            _ => false,
+        })?;
+        self.last_drawn_index = Some(idx);
+        if let Annotation::Mosaic {
+            rect,
+            effect,
+            strength,
+            ..
+        } = &self.items[idx]
+        {
+            self.mosaic_effect = *effect;
+            self.mosaic_strength = *strength;
+            return Some(*rect);
+        }
+        None
+    }
+
+    /// 更新当前活动框选马赛克的矩形范围。
+    pub fn update_active_mosaic_rect(&mut self, next_rect: PhysicalRect) {
+        if let Some(Annotation::Mosaic {
+            mode: StrokeMode::Rect,
+            rect,
+            ..
+        }) = self.last_drawn_index.and_then(|i| self.items.get_mut(i))
+        {
+            *rect = next_rect;
+        }
+    }
+
     pub fn set_line_style(&mut self, style: LineStyle) {
         self.line_style = style;
         if let Some(d) = self.polyline_draft.as_mut() {
@@ -1440,6 +1495,73 @@ impl AnnotationCanvas {
     ) {
         for item in self.items.iter().chain(self.draft.iter()) {
             draw_annotation(item, bgra, width, height, origin, clip, watermark_origin);
+        }
+        // 框选拖拽打码过程中实时绘制高对比度虚线引导框线（导出合成时 draft 为 None，不会写入成图）。
+        if let Some(Annotation::Mosaic {
+            mode: StrokeMode::Rect,
+            rect,
+            ..
+        }) = &self.draft
+        {
+            if rect.width >= 2 && rect.height >= 2 {
+                let tl = PhysicalPoint::new(rect.x, rect.y);
+                let tr = PhysicalPoint::new(rect.right(), rect.y);
+                let br = PhysicalPoint::new(rect.right(), rect.bottom());
+                let bl = PhysicalPoint::new(rect.x, rect.bottom());
+                let guide = Rgba::new(0x25, 0x89, 0xFF, 0xE6);
+                let p = draw_styled_segment(
+                    tl,
+                    tr,
+                    guide,
+                    1.6,
+                    LineStyle::Dash,
+                    0.0,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+                let p = draw_styled_segment(
+                    tr,
+                    br,
+                    guide,
+                    1.6,
+                    LineStyle::Dash,
+                    p,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+                let p = draw_styled_segment(
+                    br,
+                    bl,
+                    guide,
+                    1.6,
+                    LineStyle::Dash,
+                    p,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+                let _ = draw_styled_segment(
+                    bl,
+                    tl,
+                    guide,
+                    1.6,
+                    LineStyle::Dash,
+                    p,
+                    bgra,
+                    width,
+                    height,
+                    origin,
+                    clip,
+                );
+            }
         }
         if let Some(pd) = &self.polyline_draft {
             let mut phase = 0.0f32;
