@@ -3,6 +3,7 @@
 mod canvas;
 mod color_picker;
 mod config;
+mod countdown;
 mod floating_ui;
 mod history;
 mod history_ui;
@@ -12,6 +13,7 @@ mod logging;
 mod memory;
 mod overlay;
 mod pin;
+mod record_result;
 mod record_ui;
 mod render;
 mod session;
@@ -687,8 +689,20 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         record_ui::WM_RECORD_FINISHED => {
             if lparam.0 != 0 {
-                let notice = Box::from_raw(lparam.0 as *mut record_ui::RecordFinishNotice);
-                toast::show_toast(notice.title, notice.subtitle, notice.saved_path);
+                toast::hide_pill();
+                let mut notice = Box::from_raw(lparam.0 as *mut record_ui::RecordFinishNotice);
+                match notice.saved_path.clone() {
+                    Some(path) => record_result::show(record_result::RecordResult {
+                        path,
+                        duration_ms: notice.duration_ms,
+                        bytes: notice.bytes,
+                        frames: notice.frames,
+                        dropped: notice.dropped,
+                        thumbnail: notice.thumbnail.take(),
+                    }),
+                    // 初始化或保存失败时没有可交互的成品，仍用轻提示说明原因。
+                    None => toast::show_toast(notice.title, notice.subtitle, None),
+                }
                 memory::reclaim_after_transient_close();
             }
             LRESULT(0)

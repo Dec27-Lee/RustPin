@@ -138,6 +138,10 @@ pub struct AppConfig {
     pub recent_colors: Vec<String>,
     pub last_selection: Option<PhysicalRect>,
     pub annotation: AnnotationPrefs,
+    /// 上次录屏选择的容器格式：`mp4` / `gif`。
+    pub record_format: String,
+    /// 上次录屏选择的帧率（15 / 24 / 30 / 60）。
+    pub record_fps: u32,
 }
 
 impl Default for AppConfig {
@@ -150,6 +154,8 @@ impl Default for AppConfig {
             pin_card_style: "elevated".into(),
             pin_double_click: "close".into(),
             pin_default_topmost: true,
+            record_format: "mp4".into(),
+            record_fps: 30,
             ocr_engine: "local".into(),
             ocr_fallback_windows: true,
             local_ocr_bridge: String::new(),
@@ -453,6 +459,11 @@ impl AppConfig {
         ));
         out.push_str(&format!("history_limit = {}\n", self.history_limit));
         out.push_str(&format!(
+            "record_format = \"{}\"\n",
+            escape_toml(&self.record_format)
+        ));
+        out.push_str(&format!("record_fps = {}\n", self.record_fps));
+        out.push_str(&format!(
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
         ));
@@ -601,6 +612,19 @@ impl AppConfig {
                 "history_limit" => {
                     if let Ok(n) = val.parse::<usize>() {
                         cfg.history_limit = n.clamp(5, 500);
+                    }
+                }
+                "record_format" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "mp4" | "gif") {
+                        cfg.record_format = s;
+                    }
+                }
+                "record_fps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        if matches!(n, 15 | 24 | 30 | 60) {
+                            cfg.record_fps = n;
+                        }
                     }
                 }
                 "save_dir" => cfg.save_dir = unescape_toml(val),
@@ -1285,6 +1309,8 @@ mod tests {
             pin_card_style: "minimal".into(),
             pin_double_click: "reset".into(),
             pin_default_topmost: false,
+            record_format: "gif".into(),
+            record_fps: 15,
             ocr_engine: "ai".into(),
             ocr_fallback_windows: false,
             local_ocr_bridge: r"C:\Tools\ocr_bridge.exe".into(),

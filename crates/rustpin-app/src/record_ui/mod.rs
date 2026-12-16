@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustpin_core::PhysicalRect;
+use rustpin_core::{PhysicalPoint, PhysicalRect};
 use rustpin_platform::PlatformError;
 use rustpin_recorder::{AudioSource, RecordFormat};
 use tracing::info;
@@ -220,6 +220,15 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let bar_bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let fonts = FontSet::new(scale);
 
+    // 恢复上次选择的容器格式与帧率（首次运行默认 MP4 / 30FPS）。
+    let saved = crate::config::AppConfig::load();
+    let saved_format_idx = usize::from(saved.record_format == "gif");
+    // 帧率只记一套（MP4/GIF 共用）；GIF 的实际采集帧率在 worker 里按上限压到 15。
+    let saved_fps_idx = FPS_PRESETS
+        .iter()
+        .position(|&f| f == saved.record_fps)
+        .unwrap_or(2);
+
     let state = RecordSessionState {
         rect,
         frame,
@@ -231,9 +240,9 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         fonts,
         bar_bgra,
         phase: RecordPhase::Idle,
-        delay_idx: 0,
-        format_idx: 0,
-        fps_idx: 2,   // 默认 30FPS（MP4 流畅帧率）
+        delay_idx: 3, // 默认 3 秒倒计时（DELAY_PRESETS[3] = 3），给用户准备时间
+        format_idx: saved_format_idx,
+        fps_idx: saved_fps_idx,
         audio_idx: 1, // 默认采集系统声音
         show_input_hud,
         hud_shared,
@@ -267,7 +276,32 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// 录制区域中心（屏幕物理像素），倒计时浮窗的锚点。
+fn record_rect_center(state: &RecordSessionState) -> PhysicalPoint {
+    PhysicalPoint::new(
+        state.rect.x + state.rect.width as i32 / 2,
+        state.rect.y + state.rect.height as i32 / 2,
+    )
+}
+
+/// 把当前选择的格式与帧率写回配置，下次打开录屏沿用。
+fn save_record_prefs(state: &RecordSessionState) {
+    let format = if RecordFormat::ALL[state.format_idx] == RecordFormat::Gif {
+        "gif"
+    } else {
+        "mp4"
+    };
+    let fps = FPS_PRESETS[state.fps_idx];
+    let mut cfg = crate::config::AppConfig::load();
+    if cfg.record_format != format || cfg.record_fps != fps {
+        cfg.record_format = format.to_string();
+        cfg.record_fps = fps;
+        let _ = cfg.save();
+    }
+}
+
 fn close_active_record() {
+    crate::countdown::hide();
     let old = ACTIVE_RECORD.with(|slot| slot.borrow_mut().take());
     if let Some(state) = old {
         unsafe {
@@ -657,16 +691,20 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
         }
         Some(Ok(RecordBtn::RecordToggle)) => {
             let mut stopping_worker: Option<RecorderWorker> = None;
+            let mut pending_countdown: Option<(u32, PhysicalPoint)> = None;
             ACTIVE_RECORD.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     set_active_popup(state, None);
                     match state.phase {
                         RecordPhase::Idle => {
+                            save_record_prefs(state);
                             let delay = DELAY_PRESETS[state.delay_idx];
                             if delay == 0 {
                                 begin_recording_now(state);
                             } else {
                                 state.phase = RecordPhase::Countdown(delay);
+                                // 窗口创建放到 RefCell 借用之外，避免同步消息重入状态。
+                                pending_countdown = Some((delay, record_rect_center(state)));
                                 unsafe {
                                     SetTimer(state.bar_hwnd, TIMER_TICK, 1000, None);
                                     let _ = InvalidateRect(state.bar_hwnd, None, false);
@@ -688,9 +726,13 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                     }
                 }
             });
+            if let Some((remaining, center)) = pending_countdown {
+                crate::countdown::show(remaining, center);
+            }
             if let Some(worker) = stopping_worker {
                 // 立刻关闭录屏框与工具栏，后台线程无阻塞封装落盘并通过 WM_RECORD_FINISHED 弹完成卡片。
                 close_active_record();
+                crate::toast::show_pill_toast_ms("正在保存…".into(), 15_000);
                 worker.stop_and_save();
             }
         }
@@ -746,6 +788,8 @@ fn toggle_popup(kind: RecordPopupKind, allow_gif: bool) {
 
 fn handle_bar_timer(timer_id: usize) {
     let mut should_close = false;
+    let mut pending_countdown: Option<(u32, PhysicalPoint)> = None;
+    let mut hide_countdown = false;
     ACTIVE_RECORD.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             if timer_id == TIMER_ESC_FALLBACK {
@@ -766,11 +810,13 @@ fn handle_bar_timer(timer_id: usize) {
                 match state.phase {
                     RecordPhase::Countdown(sec) if sec > 1 => {
                         state.phase = RecordPhase::Countdown(sec - 1);
+                        pending_countdown = Some((sec - 1, record_rect_center(state)));
                         unsafe {
                             let _ = InvalidateRect(state.bar_hwnd, None, false);
                         }
                     }
                     RecordPhase::Countdown(_) => {
+                        hide_countdown = true;
                         unsafe {
                             let _ = KillTimer(state.bar_hwnd, TIMER_TICK);
                         }
@@ -787,6 +833,11 @@ fn handle_bar_timer(timer_id: usize) {
             }
         }
     });
+    if hide_countdown {
+        crate::countdown::hide();
+    } else if let Some((remaining, center)) = pending_countdown {
+        crate::countdown::show(remaining, center);
+    }
     if should_close {
         close_active_record();
     }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use rustpin_core::PhysicalRect;
+use rustpin_core::{PhysicalRect, Rgba};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
@@ -114,6 +114,16 @@ pub fn show_action_toast(title: String, subtitle: String, target_hwnd: HWND, msg
 }
 
 fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, dismiss_ms: u32) {
+    show_toast_positioned(title, subtitle, action, dismiss_ms, false);
+}
+
+fn show_toast_positioned(
+    title: String,
+    subtitle: String,
+    action: ToastAction,
+    dismiss_ms: u32,
+    centered: bool,
+) {
     close_toast();
 
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
@@ -137,8 +147,14 @@ fn show_toast_with_action(title: String, subtitle: String, action: ToastAction, 
     let width = (340.0 * scale).round() as i32;
     let height = (68.0 * scale).round() as i32;
     let margin = (18.0 * scale).round() as i32;
-    let x = work.right - width - margin;
-    let y = work.bottom - height - margin;
+    let (x, y) = if centered {
+        (
+            work.left + ((work.right - work.left) - width) / 2,
+            work.top + ((work.bottom - work.top) - height) / 2,
+        )
+    } else {
+        (work.right - width - margin, work.bottom - height - margin)
+    };
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -289,25 +305,30 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let text_x = (56.0 * s).round() as i32;
     let title_w = (close_rect.x - text_x - (6.0 * s).round() as i32).max(40);
     let sub_w = (w - text_x - (14.0 * s).round() as i32).max(40);
-    let title_y = (11.0 * s).round() as i32;
+    let has_subtitle = !st.subtitle.is_empty();
+    let title_y = if has_subtitle {
+        (11.0 * s).round() as i32
+    } else {
+        ((h as f32 - 22.0 * s) * 0.5).round() as i32
+    };
     let title_h = (22.0 * s).round() as i32;
     let sub_y = (35.0 * s).round() as i32;
     let sub_h = (20.0 * s).round() as i32;
 
     let sub_color = if action_hovered { ACCENT } else { TEXT_MUTED };
 
-    let texts = [
-        TextRun {
-            x: text_x,
-            y: title_y,
-            width: title_w,
-            height: title_h,
-            text: st.title.clone(),
-            style: TextStyle::UiBodySemibold,
-            align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
-        },
-        TextRun {
+    let mut texts = vec![TextRun {
+        x: text_x,
+        y: title_y,
+        width: title_w,
+        height: title_h,
+        text: st.title.clone(),
+        style: TextStyle::UiBodySemibold,
+        align: TextAlign::LeftEllipsis,
+        color: TOOLBAR_ICON,
+    }];
+    if has_subtitle {
+        texts.push(TextRun {
             x: text_x,
             y: sub_y,
             width: sub_w,
@@ -316,8 +337,8 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
             style: TextStyle::UiCaption,
             align: TextAlign::LeftEllipsis,
             color: sub_color,
-        },
-    ];
+        });
+    }
     blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
 }
 
@@ -431,6 +452,167 @@ unsafe extern "system" fn toast_wnd_proc(
             crate::memory::reclaim_after_transient_close();
             LRESULT(0)
         }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+const PILL_CLASS: windows::core::PCWSTR = w!("RustPin.PillToastWindow");
+const PILL_TIMER: usize = 1;
+const PILL_MS: u32 = 2000;
+static REGISTER_PILL: Once = Once::new();
+
+struct PillState {
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    scale: f32,
+    text: String,
+    fonts: FontSet,
+    bgra: Vec<u8>,
+}
+
+thread_local! {
+    static ACTIVE_PILL: RefCell<Option<PillState>> = const { RefCell::new(None) };
+}
+
+fn close_pill() {
+    let old = ACTIVE_PILL.with(|slot| slot.borrow_mut().take());
+    if let Some(st) = old {
+        unsafe {
+            let _ = KillTimer(st.hwnd, PILL_TIMER);
+            let _ = DestroyWindow(st.hwnd);
+        }
+    }
+}
+
+/// 在屏幕正中弹出单行紧凑胶囊提示：宽度随文字自适应，深色底白字，
+/// 无图标、无关闭按钮，2 秒自动消失。用于「已复制到剪贴板」这类即时反馈。
+pub fn show_pill_toast(text: String) {
+    show_pill_toast_ms(text, PILL_MS);
+}
+
+/// 同 [`show_pill_toast`]，但可指定停留时长（毫秒）。
+/// 用于「正在保存…」这类要等后台完成后才替换的进度提示。
+pub fn show_pill_toast_ms(text: String, ms: u32) {
+    close_pill();
+    let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    REGISTER_PILL.call_once(|| {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(pill_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: PILL_CLASS,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+
+    let work = primary_work_area();
+    let scale = window_scale_factor(HWND::default());
+    let width = ((text.chars().count() as f32 * 16.0 + 44.0) * scale).round() as i32;
+    let height = (42.0 * scale).round() as i32;
+    let x = work.left + (work.right - work.left - width) / 2;
+    let y = work.top + (work.bottom - work.top - height) / 2;
+
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PILL_CLASS,
+            w!("RustPin 提示"),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    }) else {
+        return;
+    };
+
+    apply_rounded_window_region(hwnd, width, height, (height / 2).max(1));
+    let state = PillState {
+        hwnd,
+        width,
+        height,
+        scale,
+        text,
+        fonts: FontSet::new(scale),
+        bgra: vec![0u8; (width as usize) * (height as usize) * 4],
+    };
+    ACTIVE_PILL.with(|slot| *slot.borrow_mut() = Some(state));
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(hwnd, None, false);
+        SetTimer(hwnd, PILL_TIMER, ms.max(200), None);
+    }
+}
+
+/// 立即关闭胶囊提示（如保存完成、结果窗即将弹出时）。
+pub fn hide_pill() {
+    close_pill();
+}
+
+fn render_pill(st: &mut PillState, hdc: HDC) {
+    let w = st.width;
+    let h = st.height;
+    let s = st.scale;
+    if st.bgra.len() < (w as usize) * (h as usize) * 4 {
+        st.bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    }
+    {
+        let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
+        // 深色中性底：在浅色和深色背景上都清晰，也不会像白卡片那样抢眼。
+        surface.fill_rounded_rect(
+            PhysicalRect::new(0, 0, w as u32, h as u32),
+            h as f32 * 0.5,
+            Rgba::new(0x22, 0x22, 0x26, 0xFF),
+        );
+    }
+    let texts = vec![TextRun {
+        x: 0,
+        y: ((h as f32 - 21.0 * s) * 0.5).round() as i32,
+        width: w,
+        height: (21.0 * s).round() as i32,
+        text: st.text.clone(),
+        style: TextStyle::UiBodySemibold,
+        align: TextAlign::Center,
+        color: WHITE,
+    }];
+    blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
+}
+
+unsafe extern "system" fn pill_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            ACTIVE_PILL.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    render_pill(st, hdc);
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PILL_TIMER => {
+            close_pill();
+            LRESULT(0)
+        }
+        WM_DESTROY => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
