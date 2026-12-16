@@ -129,6 +129,7 @@ struct SharedState {
     force_full_blit: Vec<bool>,
     render_epoch: u64,
     outcome: Option<CaptureOutcome>,
+    auto_translate: bool,
     snap_cancel: Arc<AtomicBool>,
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
     qr_epoch: u64,
@@ -337,6 +338,8 @@ pub struct OverlayOptions {
     pub initial_selection: Option<PhysicalRect>,
     pub annotation_prefs: AnnotationPrefs,
     pub pin_viewport: Option<PinViewport>,
+    /// 选区完成后直接打开翻译窗口（全局翻译快捷键使用）。
+    pub auto_translate: bool,
 }
 
 /// 为每块显示器独立创建物理像素 1:1 贴合的全屏无边框 Overlay，规避混合 DPI 跨屏模糊与错位。
@@ -396,6 +399,7 @@ impl ActiveOverlay {
             force_full_blit: vec![false; monitors.len()],
             render_epoch: 0,
             outcome: None,
+            auto_translate: options.auto_translate,
             snap_cancel: Arc::clone(&snap_cancel),
             pending_elements: Arc::clone(&pending_elements),
             qr_epoch: 0,
@@ -875,6 +879,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 DragMode::Creating { .. } | DragMode::Moving { .. } | DragMode::Resizing { .. }
             ) {
                 shared.schedule_qr_scan();
+            }
+            if shared.auto_translate && matches!(prev_drag, DragMode::Creating { .. }) {
+                if let Some(rect) = shared.session.selection.filter(|rect| !rect.is_empty()) {
+                    shared.finish(CaptureOutcome::TranslateImage(rect));
+                    return LRESULT(0);
+                }
             }
             shared.invalidate_all();
             LRESULT(0)
@@ -1369,6 +1379,11 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                 shared.finish(outcome);
             }
         }
+        x if x == b'O' as u16 && !ctrl_down => {
+            if let Some(outcome) = shared.session.confirm_extract_text() {
+                shared.finish(outcome);
+            }
+        }
         x if x == b'T' as u16 && !ctrl_down => {
             if let Some(outcome) = shared.session.confirm_translate() {
                 shared.finish(outcome);
@@ -1533,6 +1548,7 @@ mod tests {
             force_full_blit: Vec::new(),
             render_epoch: 0,
             outcome: None,
+            auto_translate: false,
             snap_cancel: Arc::new(AtomicBool::new(false)),
             pending_elements: Arc::new(Mutex::new(None)),
             qr_epoch: 0,

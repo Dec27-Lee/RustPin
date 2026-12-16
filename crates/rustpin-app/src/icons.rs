@@ -417,6 +417,9 @@ pub(crate) fn draw_toolbar_icon_sized(
                 body.min(lens) - hs
             });
         }
+        ToolbarAction::ExtractText => {
+            draw_ocr_icon(surface, cx, cy, box_px, color);
+        }
         ToolbarAction::Translate => {
             // 左上精致曲线「文」+ 右下几何「A」，采用轻量字重避免与简单几何图标对比过重。
             rasterize_sdf(surface, cx, cy, box_px, color, |p| {
@@ -1024,9 +1027,22 @@ pub(crate) enum SettingsIconKind {
     Annotation,
     Save,
     Ocr,
+    Translate,
     Shortcuts,
     ConfigMigration,
     About,
+}
+
+/// 文字识别图标：取景框四角 + 字母 A，截图工具栏「文字提取」与设置页「文字识别」共用。
+fn draw_ocr_icon(surface: &mut Surface<'_>, cx: f32, cy: f32, box_px: f32, color: Rgba) {
+    let hs_d = stroke_half(box_px, SW_DETAIL);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let corners = sd_viewfinder_corners(p, 7.8, 4.0, 2.0) - hs_d;
+        let mut a = sd_segment(p, Vec2::new(12.0, 7.6), Vec2::new(8.6, 16.4));
+        a = a.min(sd_segment(p, Vec2::new(12.0, 7.6), Vec2::new(15.4, 16.4)));
+        a = a.min(sd_segment(p, Vec2::new(9.8, 13.8), Vec2::new(14.2, 13.8)));
+        corners.min(a - hs_d)
+    });
 }
 
 pub(crate) fn draw_settings_icon(
@@ -1075,13 +1091,10 @@ pub(crate) fn draw_settings_icon(
             draw_toolbar_icon_sized(surface, ToolbarAction::Save, cx, cy, box_px, color);
         }
         SettingsIconKind::Ocr => {
-            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
-                let corners = sd_viewfinder_corners(p, 7.8, 4.0, 2.0) - hs_d;
-                let mut a = sd_segment(p, Vec2::new(12.0, 7.6), Vec2::new(8.6, 16.4));
-                a = a.min(sd_segment(p, Vec2::new(12.0, 7.6), Vec2::new(15.4, 16.4)));
-                a = a.min(sd_segment(p, Vec2::new(9.8, 13.8), Vec2::new(14.2, 13.8)));
-                corners.min(a - hs_d)
-            });
+            draw_ocr_icon(surface, cx, cy, box_px, color);
+        }
+        SettingsIconKind::Translate => {
+            draw_toolbar_icon_sized(surface, ToolbarAction::Translate, cx, cy, box_px, color);
         }
         SettingsIconKind::Shortcuts => {
             draw_keyboard_icon(surface, cx, cy, box_px, color);

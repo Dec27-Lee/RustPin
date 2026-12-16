@@ -194,6 +194,7 @@ pub enum ToolbarAction {
     Undo,
     LongScreenshot,
     RecordScreen,
+    ExtractText,
     Translate,
     QrCode,
     QrCopy,
@@ -207,7 +208,7 @@ pub enum ToolbarAction {
 }
 
 impl ToolbarAction {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Tool(ToolKind::Shape),
         Self::Tool(ToolKind::Pen),
         Self::Tool(ToolKind::Arrow),
@@ -218,6 +219,7 @@ impl ToolbarAction {
         Self::Undo,
         Self::LongScreenshot,
         Self::RecordScreen,
+        Self::ExtractText,
         Self::Translate,
         Self::Pin,
         Self::Save,
@@ -242,6 +244,7 @@ impl ToolbarAction {
             Self::Undo => ("撤销", &["Ctrl", "Z"]),
             Self::LongScreenshot => ("长截图", &["L"]),
             Self::RecordScreen => ("录屏", &["G"]),
+            Self::ExtractText => ("文字提取", &["O"]),
             Self::Translate => ("翻译", &["T"]),
             Self::QrCode => ("识别到二维码", &[]),
             Self::QrCopy | Self::QrOpenUrl | Self::QrPrev | Self::QrNext => ("", &[]),
@@ -261,7 +264,7 @@ pub struct ToolbarButton {
 
 pub struct ToolbarLayout {
     pub bar_rect: PhysicalRect,
-    pub buttons: [ToolbarButton; 15],
+    pub buttons: [ToolbarButton; 16],
     pub qr_button: Option<PhysicalRect>,
     pub arrow_chevron_rect: PhysicalRect,
     pub text_chevron_rect: PhysicalRect,
@@ -392,6 +395,7 @@ pub enum CaptureOutcome {
     CopyImage(PhysicalRect),
     SaveImage(PhysicalRect),
     PinImage(PhysicalRect),
+    ExtractTextImage(PhysicalRect),
     TranslateImage(PhysicalRect),
     LongScreenshot(PhysicalRect),
     RecordScreen(PhysicalRect),
@@ -2066,6 +2070,11 @@ impl CaptureSession {
     pub fn confirm_pin(&self) -> Option<CaptureOutcome> {
         let rect = self.target_rect_or_desktop();
         (!rect.is_empty()).then_some(CaptureOutcome::PinImage(rect))
+    }
+
+    pub fn confirm_extract_text(&self) -> Option<CaptureOutcome> {
+        let rect = self.target_rect_or_desktop();
+        (!rect.is_empty()).then_some(CaptureOutcome::ExtractTextImage(rect))
     }
 
     pub fn confirm_translate(&self) -> Option<CaptureOutcome> {

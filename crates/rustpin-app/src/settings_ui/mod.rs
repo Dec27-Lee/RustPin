@@ -4,7 +4,7 @@
 //! - `mod.rs`：窗口生命周期、Win32 消息循环、滚动条拖拽、热键录制、定时器（提示淡出与重置二次确认）、
 //!   模态文件/目录浏览与配置导入导出调度，以及单行原生 `EDIT` 子类化；
 //! - [`controls`]：复选框/下拉/输入框/只读路径预览公共表单控件、吸顶标题栏、现代半透明滚动条与下拉浮层绘制；
-//! - [`pages`]：8 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、配置迁移、关于）的内容布局与绘制。
+//! - [`pages`]：9 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、翻译、快捷键、配置迁移、关于）的内容布局与绘制。
 
 mod controls;
 mod pages;
@@ -15,11 +15,11 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
-use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
+use rustpin_ocr::{detect_local_ocr_paths, AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 use rustpin_platform::{
     format_hotkey, parse_hotkey, pick_file_dialog, pick_folder_dialog, save_file_dialog,
     PlatformError, DEFAULT_CAPTURE_HOTKEY, DEFAULT_PIN_HOTKEY, DEFAULT_QUICK_COPY_HOTKEY,
-    DEFAULT_TOGGLE_PINS_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
+    DEFAULT_TOGGLE_PINS_HOTKEY, DEFAULT_TRANSLATE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
@@ -72,6 +72,7 @@ use self::pages::{render_active_tab, TabView};
 
 const SETTINGS_CLASS: windows::core::PCWSTR = w!("RustPin.SettingsWindow");
 const WM_AI_TEST_DONE: u32 = WM_USER + 61;
+const WM_TRANSLATE_TEST_DONE: u32 = WM_USER + 62;
 /// 设置页内检查更新导致新版本状态变化时，通知主控制器刷新托盘提示。
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
 const TIMER_UPDATE: usize = 103;
@@ -102,6 +103,23 @@ pub(super) const AI_PROTOCOL_OPTIONS: [(&str, &str); 3] = [
     ("ollama", "Ollama 原生协议（/api/chat）"),
     ("anthropic", "Anthropic 协议（/v1/messages）"),
 ];
+
+pub(super) const TRANSLATE_ENGINE_OPTIONS: [(&str, &str); 3] = [
+    ("auto", "自动（AI 已配置时优先）"),
+    ("ai", "AI 模型翻译"),
+    ("free", "免 Key 在线翻译"),
+];
+
+pub(super) const TRANSLATE_LANG_OPTIONS: [(&str, &str); 5] = [
+    ("auto", "自动判断（中文 ↔ 英文）"),
+    ("zh-CN", "简体中文"),
+    ("en", "英文"),
+    ("ja", "日文"),
+    ("ko", "韩文"),
+];
+
+pub(super) const TRANSLATE_FREE_PRIORITY_OPTIONS: [(&str, &str); 2] =
+    [("bing", "Bing（推荐）"), ("google", "Google")];
 
 pub(super) const HISTORY_LIMIT_OPTIONS: [(usize, &str); 4] = [
     (20, "保留 20 条"),
@@ -188,18 +206,20 @@ pub(super) enum SettingsTab {
     Annotation,
     Save,
     Ocr,
+    Translate,
     Shortcuts,
     ConfigMigration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::System,
         Self::Capture,
         Self::Annotation,
         Self::Save,
         Self::Ocr,
+        Self::Translate,
         Self::Shortcuts,
         Self::ConfigMigration,
         Self::About,
@@ -212,6 +232,7 @@ impl SettingsTab {
             Self::Annotation => "标注",
             Self::Save => "保存",
             Self::Ocr => "文字识别",
+            Self::Translate => "翻译",
             Self::Shortcuts => "快捷键",
             Self::ConfigMigration => "配置迁移",
             Self::About => "关于",
@@ -234,6 +255,10 @@ pub(super) enum DropdownId {
     WatermarkOpacity,
     OcrEngine,
     AiProtocol,
+    TranslateEngine,
+    TranslateProtocol,
+    TranslateLang,
+    TranslateFreePriority,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +268,9 @@ pub(super) enum InputId {
     AiOcrEndpoint,
     AiOcrModel,
     AiOcrApiKey,
+    TranslateEndpoint,
+    TranslateModel,
+    TranslateApiKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +290,7 @@ pub struct ActiveHotkeys {
     pub quick_copy: Option<String>,
     pub pin: Option<String>,
     pub toggle_pins: Option<String>,
+    pub translate: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +301,7 @@ pub(super) enum HotkeyTarget {
     QuickCopy,
     Pin,
     TogglePins,
+    Translate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +324,7 @@ pub(super) enum ControlId {
     BrowseDataDir,
     ResetDataDir,
     ToggleAiKeyVisibility,
+    ToggleTranslateKeyVisibility,
     RecordHotkey(HotkeyTarget),
     ResetHotkey(HotkeyTarget),
     AddCaptureHotkey,
@@ -308,6 +339,7 @@ pub(super) enum ControlId {
     OpenRepository,
     AutoDetectLocalOcr,
     TestAiOcr,
+    TestTranslate,
     CheckUpdate,
     ScrollbarTrack,
     ScrollbarThumb,
@@ -320,6 +352,9 @@ fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
         InputId::AiOcrEndpoint => &mut cfg.ai_ocr_endpoint,
         InputId::AiOcrModel => &mut cfg.ai_ocr_model,
         InputId::AiOcrApiKey => &mut cfg.ai_ocr_api_key,
+        InputId::TranslateEndpoint => &mut cfg.translate_endpoint,
+        InputId::TranslateModel => &mut cfg.translate_model,
+        InputId::TranslateApiKey => &mut cfg.translate_api_key,
     }
 }
 
@@ -390,9 +425,12 @@ struct SettingsState {
     tracking: bool,
     confirm_reset: bool,
     show_ai_api_key: bool,
+    show_translate_api_key: bool,
     saved_notice: Option<(NoticeKind, String)>,
     ai_testing: bool,
     ai_test_status: Option<(bool, String)>,
+    translate_testing: bool,
+    translate_test_status: Option<(bool, String)>,
     update_checking: bool,
     update_status: Option<(bool, String, Option<String>)>,
     update_available: Option<(String, UpdateSource)>,
@@ -671,9 +709,12 @@ fn open_settings_window_inner(
             tracking: false,
             confirm_reset: false,
             show_ai_api_key: false,
+            show_translate_api_key: false,
             saved_notice: None,
             ai_testing: false,
             ai_test_status: None,
+            translate_testing: false,
+            translate_test_status: None,
             update_checking: false,
             update_status: None,
             update_available: None,
@@ -852,6 +893,7 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
         SettingsTab::Annotation => SettingsIconKind::Annotation,
         SettingsTab::Save => SettingsIconKind::Save,
         SettingsTab::Ocr => SettingsIconKind::Ocr,
+        SettingsTab::Translate => SettingsIconKind::Translate,
         SettingsTab::Shortcuts => SettingsIconKind::Shortcuts,
         SettingsTab::ConfigMigration => SettingsIconKind::ConfigMigration,
         SettingsTab::About => SettingsIconKind::About,
@@ -986,6 +1028,9 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             show_ai_api_key: st.show_ai_api_key,
             ai_testing: st.ai_testing,
             ai_test_status: st.ai_test_status.as_ref(),
+            show_translate_api_key: st.show_translate_api_key,
+            translate_testing: st.translate_testing,
+            translate_test_status: st.translate_test_status.as_ref(),
             update_checking: st.update_checking,
             update_installing: st.update_installing,
             update_available: st.update_available.as_ref().map(|(tag, _)| tag.as_str()),
@@ -1293,6 +1338,25 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRANSLATE_TEST_DONE => {
+            if lparam.0 != 0 {
+                let res = Box::from_raw(lparam.0 as *mut Result<String, String>);
+                SETTINGS_WIN.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.translate_testing = false;
+                        st.translate_test_status = Some(match *res {
+                            Ok(reply) => {
+                                let preview: String = reply.chars().take(24).collect();
+                                (true, format!("✓ 连接成功（模型响应：{preview}）"))
+                            }
+                            Err(err) => (false, format!("✗ {err}")),
+                        });
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_CLOSE
             if SETTINGS_WIN.with(|slot| {
                 slot.borrow()
@@ -1461,6 +1525,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.show_ai_api_key = !st.show_ai_api_key;
                         }
+                        Some((ControlId::ToggleTranslateKeyVisibility, _)) => {
+                            st.open_dropdown = None;
+                            st.show_translate_api_key = !st.show_translate_api_key;
+                        }
                         Some((ControlId::ResetPalette, _)) => {
                             st.open_dropdown = None;
                             if st.config.annotation.palette != COLOR_PALETTE {
@@ -1546,7 +1614,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.syncing_edit = true;
                             hide_edit = None;
                             let val = input_field_mut(&mut st.config, inp).clone();
-                            let mask = inp == InputId::AiOcrApiKey && !st.show_ai_api_key;
+                            let mask = (inp == InputId::AiOcrApiKey && !st.show_ai_api_key)
+                                || (inp == InputId::TranslateApiKey && !st.show_translate_api_key);
                             open_edit = Some((st.inline_edit, val, rect, st.scale, mask));
                         }
                         Some((ControlId::RecordHotkey(target), _)) => {
@@ -1614,6 +1683,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 HotkeyTarget::TogglePins => {
                                     if !st.config.hotkey_toggle_pins.is_empty() {
                                         st.config.hotkey_toggle_pins.clear();
+                                        persist_config(st, "已恢复默认快捷键", false);
+                                    }
+                                }
+                                HotkeyTarget::Translate => {
+                                    if !st.config.hotkey_translate.is_empty() {
+                                        st.config.hotkey_translate.clear();
                                         persist_config(st, "已恢复默认快捷键", false);
                                     }
                                 }
@@ -1697,6 +1772,35 @@ unsafe extern "system" fn settings_wnd_proc(
                                         let _ = PostMessageW(
                                             HWND(hwnd_raw as *mut _),
                                             WM_AI_TEST_DONE,
+                                            WPARAM(0),
+                                            LPARAM(payload as isize),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        Some((ControlId::TestTranslate, _)) => {
+                            st.open_dropdown = None;
+                            let engine = AiVisionOcrEngine::new(AiVisionOcrConfig {
+                                protocol: AiApiProtocol::from_key(&st.config.translate_protocol),
+                                endpoint: st.config.translate_endpoint.trim().to_string(),
+                                api_key: st.config.translate_api_key.trim().to_string(),
+                                model: st.config.translate_model.trim().to_string(),
+                                ..AiVisionOcrConfig::default()
+                            });
+                            if !st.translate_testing
+                                && rustpin_ocr::OcrEngine::is_available(&engine)
+                            {
+                                st.translate_testing = true;
+                                st.translate_test_status = None;
+                                let hwnd_raw = hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let res = engine.test_connection().map_err(|e| e.to_string());
+                                    let payload = Box::into_raw(Box::new(res));
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(hwnd_raw as *mut _),
+                                            WM_TRANSLATE_TEST_DONE,
                                             WPARAM(0),
                                             LPARAM(payload as isize),
                                         );
@@ -1868,6 +1972,7 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
                             HotkeyTarget::QuickCopy => st.config.hotkey_quick_copy = formatted,
                             HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
                             HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
+                            HotkeyTarget::Translate => st.config.hotkey_translate = formatted,
                         }
                         st.recording_hotkey = None;
                         persist_config(st, "全局快捷键已生效", false);
@@ -2085,6 +2190,32 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
                 persist_config(st, "接口协议已保存", false);
             }
         }
+        DropdownId::TranslateEngine => {
+            if let Some(&(k, _)) = TRANSLATE_ENGINE_OPTIONS.get(idx) {
+                st.config.translate_engine = k.to_string();
+                st.translate_test_status = None;
+                persist_config(st, "翻译引擎已保存", false);
+            }
+        }
+        DropdownId::TranslateProtocol => {
+            if let Some(&(k, _)) = AI_PROTOCOL_OPTIONS.get(idx) {
+                st.config.translate_protocol = k.to_string();
+                st.translate_test_status = None;
+                persist_config(st, "翻译接口协议已保存", false);
+            }
+        }
+        DropdownId::TranslateLang => {
+            if let Some(&(k, _)) = TRANSLATE_LANG_OPTIONS.get(idx) {
+                st.config.translate_target_lang = k.to_string();
+                persist_config(st, "翻译目标语言已保存", false);
+            }
+        }
+        DropdownId::TranslateFreePriority => {
+            if let Some(&(k, _)) = TRANSLATE_FREE_PRIORITY_OPTIONS.get(idx) {
+                st.config.translate_free_priority = k.to_string();
+                persist_config(st, "免 Key 翻译渠道已保存", false);
+            }
+        }
         DropdownId::UpdateSource => {
             if st.update_checking || st.update_installing {
                 return;
@@ -2287,6 +2418,12 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
     {
         return true;
     }
+    if exclude != HotkeyTarget::Translate
+        && canonical_hotkey_label(&cfg.hotkey_translate, DEFAULT_TRANSLATE_HOTKEY)
+            .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
     false
 }
 
@@ -2366,9 +2503,15 @@ fn apply_edit_text(st: &mut SettingsState, inp: InputId) {
         *slot = trimmed;
         if matches!(
             inp,
-            InputId::AiOcrEndpoint | InputId::AiOcrModel | InputId::AiOcrApiKey
+            InputId::AiOcrEndpoint
+                | InputId::AiOcrModel
+                | InputId::AiOcrApiKey
+                | InputId::TranslateEndpoint
+                | InputId::TranslateModel
+                | InputId::TranslateApiKey
         ) {
             st.ai_test_status = None;
+            st.translate_test_status = None;
         }
         persist_config(st, "设置已自动保存", false);
     }

@@ -11,6 +11,7 @@ pub const HOTKEY_CAPTURE_ID: i32 = 1;
 pub const HOTKEY_PIN_ID: i32 = 2;
 pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
 pub const HOTKEY_QUICK_COPY_ID: i32 = 4;
+pub const HOTKEY_TRANSLATE_ID: i32 = 5;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
@@ -18,6 +19,7 @@ pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
 pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "F4";
 pub const DEFAULT_PIN_HOTKEY: &str = "F3";
 pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
+pub const DEFAULT_TRANSLATE_HOTKEY: &str = "Ctrl+Alt+T";
 
 /// 判断给定 `WM_HOTKEY` ID 是否属于截图快捷键（主快捷键或附加自定义快捷键）。
 pub const fn is_capture_hotkey_id(id: i32) -> bool {
@@ -265,6 +267,16 @@ impl HotKeyRegistration {
             HOTKEY_TOGGLE_PINS_ID,
             preferred,
             DEFAULT_TOGGLE_PINS_HOTKEY,
+        )
+    }
+
+    /// 注册全局翻译截图快捷键（默认 `Ctrl+Alt+T`，选区完成后直接打开翻译窗口）。
+    pub fn register_translate(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
+        Self::register_single(
+            hwnd,
+            HOTKEY_TRANSLATE_ID,
+            preferred,
+            DEFAULT_TRANSLATE_HOTKEY,
         )
     }
 

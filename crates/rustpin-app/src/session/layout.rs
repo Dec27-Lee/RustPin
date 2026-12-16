@@ -58,11 +58,7 @@ impl CaptureSession {
         let chevron_w = (16.0 * m.scale).round() as i32;
         let editing_pin = self.pin_image_bounds.is_some();
         let has_qr = !self.qr_results.is_empty();
-        let base_count = if editing_pin {
-            13
-        } else {
-            ToolbarAction::ALL.len() as i32
-        };
+        let base_count = ToolbarAction::ALL.len() as i32 - if editing_pin { 2 } else { 0 };
         let count = base_count + i32::from(has_qr);
         let bar_w = m.pad_x * 2
             + m.grip_w
@@ -86,7 +82,7 @@ impl CaptureSession {
         let mut buttons = [ToolbarButton {
             action: ToolbarAction::Pin,
             rect: PhysicalRect::default(),
-        }; 15];
+        }; 16];
         let mut qr_button = None;
         let mut dividers = [0i32; 2];
         let mut arrow_chevron_rect = PhysicalRect::default();
@@ -1200,6 +1196,10 @@ impl CaptureSession {
             ToolbarAction::RecordScreen => {
                 self.toolbar_menu = ToolbarMenu::None;
                 self.selection.map(CaptureOutcome::RecordScreen)
+            }
+            ToolbarAction::ExtractText => {
+                self.toolbar_menu = ToolbarMenu::None;
+                self.confirm_extract_text()
             }
             ToolbarAction::Translate => {
                 self.toolbar_menu = ToolbarMenu::None;

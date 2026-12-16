@@ -24,6 +24,7 @@ mod stitch_ui;
 mod text;
 mod theme;
 mod toast;
+mod translate_layout;
 mod translate_ui;
 mod updater;
 
@@ -39,7 +40,7 @@ use rustpin_platform::{
     PlatformError, SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT,
     CMD_HISTORY, CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN,
     CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID,
-    HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID, HOTKEY_TRANSLATE_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -73,6 +74,7 @@ struct AppController {
     quick_copy_hotkey: Option<HotKeyRegistration>,
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
+    translate_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
     overlay_quick_copy: bool,
     editing_pin: Option<HWND>,
@@ -140,6 +142,10 @@ impl AppController {
                 .toggle_pins_hotkey
                 .as_ref()
                 .map(|h| h.label().to_string()),
+            translate: self
+                .translate_hotkey
+                .as_ref()
+                .map(|h| h.label().to_string()),
         }
     }
 
@@ -182,6 +188,7 @@ impl AppController {
         self.quick_copy_hotkey = None;
         self.pin_hotkey = None;
         self.toggle_pins_hotkey = None;
+        self.translate_hotkey = None;
 
         let mut any_conflict = false;
         match HotKeyRegistration::register_capture(self.hwnd, &self.config.hotkey_capture) {
@@ -217,6 +224,13 @@ impl AppController {
                 any_conflict = true;
             }
         }
+        match HotKeyRegistration::register_translate(self.hwnd, &self.config.hotkey_translate) {
+            Ok(reg) => self.translate_hotkey = Some(reg),
+            Err(err) => {
+                warn!("failed to bind translate hotkey: {err}");
+                any_conflict = true;
+            }
+        }
 
         let tooltip = self.build_tray_tooltip();
         self.tray.update_tooltip(&tooltip);
@@ -229,7 +243,8 @@ impl AppController {
             || self.config.hotkey_capture_extra != next.hotkey_capture_extra
             || self.config.hotkey_quick_copy != next.hotkey_quick_copy
             || self.config.hotkey_pin != next.hotkey_pin
-            || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
+            || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins
+            || self.config.hotkey_translate != next.hotkey_translate;
         let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
         let expected_history_dir = AppConfig::app_data_dir().join("history");
         if self.history.root() != expected_history_dir {
@@ -297,14 +312,19 @@ impl AppController {
             let _ = overlay.confirm_copy();
             return;
         }
-        self.start_capture_with_mode(true);
+        self.start_capture_with_mode(true, false);
     }
 
     fn start_capture(&mut self) {
-        self.start_capture_with_mode(false);
+        self.start_capture_with_mode(false, false);
     }
 
-    fn start_capture_with_mode(&mut self, quick_copy_mode: bool) {
+    /// 全局翻译快捷键：选区完成后直接打开翻译窗口，无需再按 T。
+    fn start_translate_capture(&mut self) {
+        self.start_capture_with_mode(false, true);
+    }
+
+    fn start_capture_with_mode(&mut self, quick_copy_mode: bool, auto_translate: bool) {
         if self.overlay.is_some() {
             return;
         }
@@ -345,6 +365,7 @@ impl AppController {
                 initial_selection: None,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport: None,
+                auto_translate,
             },
         ) {
             Ok(overlay) => {
@@ -412,6 +433,7 @@ impl AppController {
                 initial_selection,
                 annotation_prefs: self.config.annotation.clone(),
                 pin_viewport,
+                auto_translate: false,
             },
         ) {
             Ok(overlay) => {
@@ -533,6 +555,25 @@ impl AppController {
                 }
                 self.spawn_pin(cropped);
             }
+            CaptureOutcome::ExtractTextImage(rect) => {
+                if editing_pin.is_none() {
+                    self.remember_selection(rect);
+                }
+                let Some(cropped) = capture_image(snapshot, rect) else {
+                    return;
+                };
+                let ocr_cfg = self.config.to_ocr_config();
+                let translate_cfg = self.config.to_translate_config();
+                match translate_ui::spawn_translate_window(
+                    cropped,
+                    ocr_cfg,
+                    translate_cfg,
+                    translate_ui::TranslateWindowMode::TextExtract,
+                ) {
+                    Ok(()) => info!("opened screenshot text extraction window"),
+                    Err(err) => error!("failed to open text extraction window: {err}"),
+                }
+            }
             CaptureOutcome::TranslateImage(rect) => {
                 if editing_pin.is_none() {
                     self.remember_selection(rect);
@@ -541,7 +582,13 @@ impl AppController {
                     return;
                 };
                 let ocr_cfg = self.config.to_ocr_config();
-                match translate_ui::spawn_translate_window(cropped, ocr_cfg) {
+                let translate_cfg = self.config.to_translate_config();
+                match translate_ui::spawn_translate_window(
+                    cropped,
+                    ocr_cfg,
+                    translate_cfg,
+                    translate_ui::TranslateWindowMode::Translate,
+                ) {
                     Ok(()) => info!("opened screenshot translation window"),
                     Err(err) => error!("failed to open translation window: {err}"),
                 }
@@ -637,6 +684,8 @@ fn run_app() -> Result<(), PlatformError> {
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
+    let translate_hotkey =
+        HotKeyRegistration::register_translate(hwnd, &config.hotkey_translate).ok();
 
     let capture_label =
         format_capture_hotkey_summary(capture_hotkey.as_ref(), &capture_extra_hotkeys);
@@ -657,6 +706,7 @@ fn run_app() -> Result<(), PlatformError> {
         quick_copy_hotkey,
         pin_hotkey,
         toggle_pins_hotkey,
+        translate_hotkey,
         overlay: None,
         overlay_quick_copy: false,
         editing_pin: None,
@@ -729,6 +779,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 HOTKEY_TOGGLE_PINS_ID => {
                     let _ = crate::pin::toggle_all_pins_visibility();
                 }
+                HOTKEY_TRANSLATE_ID => controller.borrow_mut().start_translate_capture(),
                 _ => {}
             }
             LRESULT(0)
