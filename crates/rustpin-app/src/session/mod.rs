@@ -16,6 +16,7 @@ use crate::canvas::{
 };
 use crate::color_picker::{ColorPickerState, PickerFocus, PickerHit};
 use crate::config::AnnotationPrefs;
+use crate::size_editor::{SizeEditorHit, SizeEditorState};
 
 const HANDLE_HIT_RADIUS: i32 = 8;
 const MIN_SELECTION_PX: u32 = 2;
@@ -422,6 +423,8 @@ pub struct CaptureSession {
     pub hovered_style: Option<StyleWidget>,
     pub style_popover: StylePopover,
     pub color_picker: Option<ColorPickerState>,
+    pub size_editor: Option<SizeEditorState>,
+    pub hovered_size_badge: bool,
     pub qr_results: Vec<rustpin_ocr::QrDetection>,
     pub qr_index: usize,
     pub qr_copied: bool,
@@ -461,6 +464,8 @@ impl CaptureSession {
             hovered_style: None,
             style_popover: StylePopover::None,
             color_picker: None,
+            size_editor: None,
+            hovered_size_badge: false,
             qr_results: Vec::new(),
             qr_index: 0,
             qr_copied: false,
@@ -765,6 +770,7 @@ impl CaptureSession {
     pub fn show_shortcut_guide(&self) -> bool {
         self.show_guide_enabled
             && self.color_picker.is_none()
+            && self.size_editor.is_none()
             && self.canvas.active_tool.is_none()
             && !self.canvas.is_editing_text()
     }
@@ -799,6 +805,73 @@ impl CaptureSession {
             mb,
             scale,
         ));
+    }
+
+    /// 打开选区左上角尺寸/坐标精确编辑弹层。
+    pub fn open_size_editor(&mut self, anchor_rect: PhysicalRect) {
+        if self.pin_image_bounds.is_some() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let mon = self
+            .monitor_for(PhysicalPoint::new(anchor_rect.x, anchor_rect.y))
+            .cloned();
+        let (mb, scale) = mon
+            .map(|m| (m.bounds, m.scale_factor().clamp(1.0, 3.0)))
+            .unwrap_or_else(|| (self.desktop_bounds(), 1.0));
+        self.toolbar_menu = ToolbarMenu::None;
+        self.style_popover = StylePopover::None;
+        self.color_picker = None;
+        self.hovered_action = None;
+        self.hovered_style = None;
+        self.hovered_qr = None;
+        self.size_editor = Some(SizeEditorState::open(sel, anchor_rect, mb, scale));
+    }
+
+    /// 确认尺寸/坐标编辑并更新当前截图选区，返回选区是否发生有效变更。
+    pub fn confirm_size_editor(&mut self) -> bool {
+        let Some(editor) = self.size_editor.take() else {
+            return false;
+        };
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let next = editor.resolve_rect(sel, self.desktop_bounds());
+        let changed = next != sel;
+        if changed {
+            self.clear_qr();
+            self.selection = Some(next);
+        }
+        self.hovered_size_badge = self.hit_size_badge(self.cursor).is_some();
+        changed
+    }
+
+    /// 取消尺寸/坐标编辑并关闭弹层。
+    pub fn cancel_size_editor(&mut self) {
+        self.size_editor = None;
+        self.hovered_size_badge = self.hit_size_badge(self.cursor).is_some();
+    }
+
+    /// 处理尺寸编辑弹层打开时的左键点击，返回是否确认修改了选区（用于通知触发二维码重扫）。
+    pub fn size_editor_left_down(&mut self, pt: PhysicalPoint) -> bool {
+        self.cursor = pt;
+        let hit = self.size_editor.as_ref().and_then(|e| e.hit_test(pt));
+        match hit {
+            Some(SizeEditorHit::Field(field)) => {
+                if let Some(ed) = self.size_editor.as_mut() {
+                    ed.focus_field(field);
+                }
+                false
+            }
+            Some(SizeEditorHit::ConfirmBtn) => self.confirm_size_editor(),
+            Some(SizeEditorHit::CancelBtn | SizeEditorHit::CloseBtn) | None => {
+                self.cancel_size_editor();
+                false
+            }
+            Some(SizeEditorHit::PanelBody) => false,
+        }
     }
 
     /// 将调色板当前实时选色同步预览到画布及刚绘制的活动标注上。
@@ -968,7 +1041,10 @@ impl CaptureSession {
         if self.is_color_picker_eyedropper() {
             return true;
         }
-        if self.color_picker.is_some() || self.pin_image_bounds.is_some() {
+        if self.color_picker.is_some()
+            || self.size_editor.is_some()
+            || self.pin_image_bounds.is_some()
+        {
             return false;
         }
         !matches!(
@@ -994,6 +1070,7 @@ impl CaptureSession {
                 | DragMode::ColorPickerAlpha
         ) && self.hovered_action.is_none()
             && self.hovered_qr.is_none()
+            && !self.hovered_size_badge
             && self.toolbar_menu == ToolbarMenu::None
             && self.canvas.active_tool.is_none()
     }
@@ -1051,6 +1128,13 @@ impl CaptureSession {
     pub fn handle_wheel(&mut self, delta: i32) -> bool {
         if self.color_picker.is_some() {
             return self.color_picker_wheel(delta);
+        }
+        if let Some(ed) = self.size_editor.as_mut() {
+            if let Some(SizeEditorHit::Field(field)) = ed.hovered {
+                ed.focus = field;
+                return ed.step_focused(delta);
+            }
+            return false;
         }
         if self.selection.is_none() {
             return self.cycle_snap_level(delta);
@@ -1402,16 +1486,22 @@ impl CaptureSession {
                     }
                     return;
                 }
+                if let Some(ed) = self.size_editor.as_mut() {
+                    ed.hovered = ed.hit_test(pt);
+                    return;
+                }
                 if self.selection.is_none() {
                     self.snap_level = 0;
                     self.hovered_snap = self.find_snap_rect(pt);
                     self.hovered_action = None;
                     self.hovered_style = None;
                     self.hovered_qr = None;
+                    self.hovered_size_badge = false;
                 } else {
                     self.hovered_snap = None;
                     self.hovered_action = self.hit_toolbar(pt);
                     self.hovered_qr = self.hit_qr_bar(pt);
+                    self.hovered_size_badge = self.hit_size_badge(pt).is_some();
                     self.update_style_hover(pt);
                     if self.canvas.is_drawing_polyline() {
                         let clamp = self.selection.unwrap_or(bounds);
@@ -1786,6 +1876,10 @@ impl CaptureSession {
                 return None;
             }
             self.cancel_color_picker();
+            return None;
+        }
+        if self.size_editor.is_some() {
+            self.cancel_size_editor();
             return None;
         }
         if self.toolbar_menu != ToolbarMenu::None {
@@ -2589,5 +2683,67 @@ mod tests {
             apex_px.r > 200 && apex_px.g < 120,
             "curved polyline apex should render red pixels, got {apex_px:?}"
         );
+    }
+
+    #[test]
+    fn clicking_size_badge_opens_popover_and_updates_selection() {
+        let mut s = test_session();
+        s.selection = Some(PhysicalRect::new(160, 140, 320, 240));
+
+        // 命中左上角尺寸徽标并打开编辑弹层
+        let sel = s.selection.unwrap();
+        let pill_local = crate::render::compute_region_pill_local_rect(
+            sel,
+            s.monitors[0].bounds,
+            1.0,
+            &s.region_label(sel),
+        )
+        .expect("pill rect");
+        let badge_pt = PhysicalPoint::new(
+            s.monitors[0].bounds.x + pill_local.x + pill_local.width as i32 / 2,
+            s.monitors[0].bounds.y + pill_local.y + pill_local.height as i32 / 2,
+        );
+        let hit_badge = s.hit_size_badge(badge_pt).expect("should hit size badge");
+        s.open_size_editor(hit_badge);
+        assert!(s.size_editor.is_some());
+        assert!(!s.show_magnifier());
+
+        // 编辑宽=500、高=280、X=200、Y=180 并点击「确定」
+        {
+            let ed = s.size_editor.as_mut().unwrap();
+            for ch in ['5', '0', '0'] {
+                assert!(ed.push_char(ch));
+            }
+            ed.cycle_focus(false);
+            for ch in ['2', '8', '0'] {
+                assert!(ed.push_char(ch));
+            }
+            ed.cycle_focus(false);
+            for ch in ['2', '0', '0'] {
+                assert!(ed.push_char(ch));
+            }
+            ed.cycle_focus(false);
+            for ch in ['1', '8', '0'] {
+                assert!(ed.push_char(ch));
+            }
+        }
+        let confirm_rc = s.size_editor.as_ref().unwrap().layout().confirm_rect;
+        let confirm_pt = PhysicalPoint::new(
+            confirm_rc.x + confirm_rc.width as i32 / 2,
+            confirm_rc.y + confirm_rc.height as i32 / 2,
+        );
+        assert!(s.size_editor_left_down(confirm_pt));
+        assert!(s.size_editor.is_none());
+        assert_eq!(s.selection, Some(PhysicalRect::new(200, 180, 500, 280)));
+
+        // 再次打开后点击弹层外部应取消且不改变选区
+        let badge2 = s
+            .hit_size_badge(PhysicalPoint::new(210, 156))
+            .expect("updated badge hit");
+        s.open_size_editor(badge2);
+        assert!(s.size_editor.is_some());
+        assert!(!s.size_editor_left_down(PhysicalPoint::new(5, 5)));
+        assert!(s.size_editor.is_none());
+        assert_eq!(s.selection, Some(PhysicalRect::new(200, 180, 500, 280)));
     }
 }

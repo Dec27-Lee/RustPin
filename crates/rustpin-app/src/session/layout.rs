@@ -1141,6 +1141,7 @@ impl CaptureSession {
     pub fn qr_bar_layout(&self) -> Option<QrBarLayout> {
         if self.drag != DragMode::Idle
             || self.color_picker.is_some()
+            || self.size_editor.is_some()
             || self.toolbar_menu != ToolbarMenu::None
             || self.style_popover != StylePopover::None
         {
@@ -1326,5 +1327,23 @@ impl CaptureSession {
     pub fn point_in_qr_bar(&self, pt: PhysicalPoint) -> bool {
         self.qr_bar_layout()
             .is_some_and(|layout| layout.bar_rect.contains(pt))
+    }
+
+    /// 判断光标是否命中选区左上角「宽 × 高」尺寸徽标，命中时返回该徽标的全局矩形（用于点击弹窗编辑）。
+    pub fn hit_size_badge(&self, pt: PhysicalPoint) -> Option<PhysicalRect> {
+        if self.pin_image_bounds.is_some()
+            || self.drag != DragMode::Idle
+            || self.color_picker.is_some()
+        {
+            return None;
+        }
+        let sel = self.selection?;
+        let mon = self.monitor_for(pt)?;
+        let mb = mon.bounds;
+        let scale = mon.scale_factor().clamp(1.0, 3.0);
+        let label = self.region_label(sel);
+        let local = crate::render::compute_region_pill_local_rect(sel, mb, scale, &label)?;
+        let global = PhysicalRect::new(mb.x + local.x, mb.y + local.y, local.width, local.height);
+        global.contains(pt).then_some(global)
     }
 }

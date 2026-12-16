@@ -14,6 +14,7 @@ mod surface;
 mod toolbar;
 
 pub(crate) use crate::icons::draw_toolbar_icon;
+pub(crate) use overlays::compute_region_pill_local_rect;
 pub(crate) use surface::Surface;
 pub(crate) use toolbar::{draw_chevron, draw_toolbar_grip};
 
@@ -27,14 +28,16 @@ use crate::session::{
     ArrowHit, CaptureSession, ColorFormat, DragMode, PolylineHit, PopupLayout, QrBarAction,
     ShapeHit, StylePopover, StyleWidget, ToolbarAction, ToolbarMenu,
 };
+use crate::size_editor::{SizeEditorHit, SizeField};
 use crate::text::TextRun;
 
 use self::color_picker::{collect_color_picker_bounds, draw_color_picker};
 
 use self::overlays::{
     collect_qr_bar_bounds, collect_region_frame_bounds, collect_ruler_bounds,
-    compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler, draw_qr_bar,
-    draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout, magnifier_panel_rect,
+    collect_size_editor_bounds, compute_shortcut_guide_layout, draw_magnifier, draw_pixel_ruler,
+    draw_qr_bar, draw_region_frame, draw_shortcut_guide, draw_shortcut_guide_with_layout,
+    draw_size_editor, magnifier_panel_rect,
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_arrow_handle_bounds, collect_mosaic_rect_bounds,
@@ -96,7 +99,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 10;
+const LAYER_COUNT: usize = 11;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -107,6 +110,7 @@ const LAYER_GUIDE: usize = 6;
 const LAYER_MAGNIFIER: usize = 7;
 const LAYER_COLOR_PICKER: usize = 8;
 const LAYER_QR_BAR: usize = 9;
+const LAYER_SIZE_EDITOR: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -118,6 +122,7 @@ enum LayerKey {
     Region {
         rect: PhysicalRect,
         with_handles: bool,
+        badge_highlighted: bool,
     },
     ShapeHandles {
         kind: ShapeKind,
@@ -221,6 +226,16 @@ enum LayerKey {
         copied: bool,
         hovered: Option<QrBarAction>,
     },
+    SizeEditor {
+        panel_rect: PhysicalRect,
+        w_text: String,
+        h_text: String,
+        x_text: String,
+        y_text: String,
+        focus: SizeField,
+        select_all_pending: bool,
+        hovered: Option<SizeEditorHit>,
+    },
 }
 
 /// 单块显示器的跨帧增量渲染状态：记录上一帧高光区域与各叠加层的外包矩形和内容指纹，
@@ -268,12 +283,15 @@ pub fn render_monitor(
     let mut texts = Vec::with_capacity(5);
 
     if let Some((rect, with_handles)) = session.region_frame() {
+        let badge_highlighted =
+            with_handles && (session.hovered_size_badge || session.size_editor.is_some());
         draw_region_frame(
             &mut surface,
             rect,
             mb,
             scale,
             with_handles,
+            badge_highlighted,
             &session.region_label(rect),
             &mut texts,
         );
@@ -308,6 +326,10 @@ pub fn render_monitor(
 
     if let Some(qr_layout) = session.qr_bar_layout() {
         draw_qr_bar(&mut surface, session, &qr_layout, mb, scale, &mut texts);
+    }
+
+    if let Some(editor) = &session.size_editor {
+        draw_size_editor(&mut surface, editor, mb, &mut texts);
     }
 
     texts
@@ -366,7 +388,13 @@ pub fn render_monitor_incremental(
     // 1: 选区/吸附边框、8 点手柄与尺寸胶囊层
     let region_target = session.region_frame();
     if let Some((rect, with_handles)) = region_target {
-        curr_keys[LAYER_REGION] = LayerKey::Region { rect, with_handles };
+        let badge_highlighted =
+            with_handles && (session.hovered_size_badge || session.size_editor.is_some());
+        curr_keys[LAYER_REGION] = LayerKey::Region {
+            rect,
+            with_handles,
+            badge_highlighted,
+        };
         collect_region_frame_bounds(
             rect,
             mb,
@@ -668,6 +696,24 @@ pub fn render_monitor_incremental(
         }
     }
 
+    // 10: 选区尺寸与坐标编辑弹层
+    if let Some(editor) = &session.size_editor {
+        let panel_rect = editor.layout().panel_rect;
+        if panel_rect.intersect(&mb).is_some() {
+            curr_keys[LAYER_SIZE_EDITOR] = LayerKey::SizeEditor {
+                panel_rect,
+                w_text: editor.w_text.clone(),
+                h_text: editor.h_text.clone(),
+                x_text: editor.x_text.clone(),
+                y_text: editor.y_text.clone(),
+                focus: editor.focus,
+                select_all_pending: editor.select_all_pending,
+                hovered: editor.hovered,
+            };
+            collect_size_editor_bounds(editor, mb, mon_local, &mut curr_rects[LAYER_SIZE_EDITOR]);
+        }
+    }
+
     // 首帧未初始化时执行一次全屏渲染并保存状态。
     if !state.initialized {
         let texts = render_monitor(session, monitor, cache, dst_bgra);
@@ -783,12 +829,15 @@ pub fn render_monitor_incremental(
 
     if redraw[LAYER_REGION] {
         if let Some((rect, with_handles)) = region_target {
+            let badge_highlighted =
+                with_handles && (session.hovered_size_badge || session.size_editor.is_some());
             draw_region_frame(
                 &mut surface,
                 rect,
                 mb,
                 scale,
                 with_handles,
+                badge_highlighted,
                 &session.region_label(rect),
                 &mut texts,
             );
@@ -824,6 +873,11 @@ pub fn render_monitor_incremental(
     if redraw[LAYER_QR_BAR] {
         if let Some(ref ql) = qr_layout {
             draw_qr_bar(&mut surface, session, ql, mb, scale, &mut texts);
+        }
+    }
+    if redraw[LAYER_SIZE_EDITOR] {
+        if let Some(editor) = &session.size_editor {
+            draw_size_editor(&mut surface, editor, mb, &mut texts);
         }
     }
 
@@ -1407,8 +1461,8 @@ mod tests {
         // 5.9 马赛克框选拖拽实时虚线框线与二次调整控点增量渲染校验
         let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Mosaic));
         session.canvas.mosaic_mode = StrokeMode::Rect;
-        session.on_left_down(PhysicalPoint::new(360, 220));
-        session.on_mouse_move(PhysicalPoint::new(500, 310));
+        session.on_left_down(PhysicalPoint::new(380, 260));
+        session.on_mouse_move(PhysicalPoint::new(520, 340));
         assert_step(
             "mosaic-rect-draft-outline",
             &session,
@@ -1416,7 +1470,8 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
-        session.on_left_up(PhysicalPoint::new(500, 310));
+        session.on_left_up(PhysicalPoint::new(520, 340));
+        assert!(session.canvas.active_mosaic_rect().is_some());
         assert_step(
             "mosaic-rect-active-handles",
             &session,
@@ -1427,9 +1482,10 @@ mod tests {
 
         // 5.10 箭头绘制、中点拖拽弯曲与句柄增量渲染校验
         let _ = session.trigger_toolbar(ToolbarAction::SelectArrowGroupTool(ToolKind::Arrow));
-        session.on_left_down(PhysicalPoint::new(360, 340));
-        session.on_mouse_move(PhysicalPoint::new(580, 340));
-        session.on_left_up(PhysicalPoint::new(580, 340));
+        session.on_left_down(PhysicalPoint::new(380, 420));
+        session.on_mouse_move(PhysicalPoint::new(600, 420));
+        session.on_left_up(PhysicalPoint::new(600, 420));
+        assert!(session.canvas.active_arrow().is_some());
         assert_step(
             "arrow-straight-handles",
             &session,
@@ -1437,8 +1493,8 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
-        session.on_left_down(PhysicalPoint::new(470, 340));
-        session.on_mouse_move(PhysicalPoint::new(470, 270));
+        session.on_left_down(PhysicalPoint::new(490, 420));
+        session.on_mouse_move(PhysicalPoint::new(490, 350));
         assert_step(
             "arrow-bent-curve-dragging",
             &session,
@@ -1446,9 +1502,58 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
-        session.on_left_up(PhysicalPoint::new(470, 270));
+        session.on_left_up(PhysicalPoint::new(490, 350));
+        assert!(session.canvas.active_arrow().unwrap().2.is_some());
         assert_step(
             "arrow-bent-curve-committed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+
+        // 5.11 点击选区左上角尺寸徽标弹出位置与宽高编辑器并确认更新选区
+        let badge_rect = {
+            let sel = session.selection.unwrap();
+            let scale = monitor.scale_factor().clamp(1.0, 3.0);
+            let local = compute_region_pill_local_rect(
+                sel,
+                monitor.bounds,
+                scale,
+                &session.region_label(sel),
+            )
+            .expect("size badge should exist");
+            PhysicalRect::new(
+                monitor.bounds.x + local.x,
+                monitor.bounds.y + local.y,
+                local.width,
+                local.height,
+            )
+        };
+        session.open_size_editor(badge_rect);
+        assert_step(
+            "size-editor-open",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        if let Some(ed) = session.size_editor.as_mut() {
+            let _ = ed.push_char('3');
+            let _ = ed.push_char('6');
+            let _ = ed.push_char('0');
+            ed.cycle_focus(false);
+        }
+        assert_step(
+            "size-editor-typed",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        assert!(session.confirm_size_editor());
+        assert_step(
+            "size-editor-confirmed",
             &session,
             &mut inc_buf,
             &mut ref_buf,

@@ -19,6 +19,7 @@ mod render;
 mod session;
 mod settings_ui;
 mod sha256;
+mod size_editor;
 mod stitch_ui;
 mod text;
 mod theme;

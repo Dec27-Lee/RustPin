@@ -46,6 +46,7 @@ use crate::session::{
     ArrowHit, CaptureOutcome, CaptureSession, DragMode, HitTarget, PolylineHit, QrBarAction,
     ResizeHandle, ShapeHit, StyleAction, StylePopover, StyleWidget, ToolbarMenu,
 };
+use crate::size_editor::SizeEditorHit;
 use crate::text::FontSet;
 
 pub const WM_CAPTURE_DONE: u32 = WM_USER + 201;
@@ -708,9 +709,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                         _ => IDC_ARROW,
                     }
                 }
+            } else if let Some(ed) = &shared.session.size_editor {
+                match ed.hit_test(gp) {
+                    Some(SizeEditorHit::Field(_)) => IDC_IBEAM,
+                    Some(
+                        SizeEditorHit::CloseBtn
+                        | SizeEditorHit::ConfirmBtn
+                        | SizeEditorHit::CancelBtn,
+                    ) => IDC_HAND,
+                    _ => IDC_ARROW,
+                }
             } else if shared.session.hit_toolbar(gp).is_some()
                 || shared.session.hit_style_bar(gp).is_some()
                 || shared.session.hit_qr_bar(gp).is_some()
+                || shared.session.hit_size_badge(gp).is_some()
             {
                 IDC_HAND
             } else if shared.session.point_in_qr_bar(gp) {
@@ -764,6 +776,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                     SetCapture(hwnd);
                 }
                 let _ = SetFocus(hwnd);
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
+            if shared.session.size_editor.is_some() {
+                let changed = shared.session.size_editor_left_down(pt);
+                let _ = SetFocus(hwnd);
+                if changed {
+                    shared.schedule_qr_scan();
+                }
                 shared.invalidate_all();
                 return LRESULT(0);
             }
@@ -825,6 +846,12 @@ unsafe extern "system" fn overlay_wnd_proc(
             if shared.session.point_in_qr_bar(pt) {
                 return LRESULT(0);
             }
+            if let Some(badge_rect) = shared.session.hit_size_badge(pt) {
+                shared.session.open_size_editor(badge_rect);
+                let _ = SetFocus(hwnd);
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
             SetCapture(hwnd);
             let _ = SetFocus(hwnd);
             shared.session.on_left_down(pt);
@@ -864,6 +891,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut shared = ctx.shared.borrow_mut();
             if shared.session.color_picker.is_some() {
                 let _ = shared.session.color_picker_left_down(pt);
+                shared.invalidate_all();
+                return LRESULT(0);
+            }
+            if shared.session.size_editor.is_some() {
+                if shared.session.size_editor_left_down(pt) {
+                    shared.schedule_qr_scan();
+                }
                 shared.invalidate_all();
                 return LRESULT(0);
             }
@@ -949,6 +983,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Some(picker) = shared.session.color_picker.as_mut() {
                     if !picker.eyedropper_active && picker.push_char(ch) {
                         shared.session.sync_color_picker_preview();
+                        shared.invalidate_all();
+                    }
+                    return LRESULT(0);
+                }
+                if let Some(ed) = shared.session.size_editor.as_mut() {
+                    if ed.push_char(ch) {
                         shared.invalidate_all();
                     }
                     return LRESULT(0);
@@ -1052,6 +1092,68 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
                         shared.session.sync_color_picker_preview();
                         shared.invalidate_all();
                     }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // 选区尺寸与坐标编辑弹层打开时优先拦截键盘输入（支持 Tab 切换、上下键步进、Enter 确认、Esc 取消）。
+    if shared.session.size_editor.is_some() {
+        match vk {
+            x if x == VK_ESCAPE.0 => {
+                shared.session.cancel_size_editor();
+                shared.invalidate_all();
+            }
+            x if x == VK_RETURN.0 => {
+                if shared.session.confirm_size_editor() {
+                    shared.schedule_qr_scan();
+                }
+                shared.invalidate_all();
+            }
+            x if x == VK_TAB.0 => {
+                if let Some(ed) = shared.session.size_editor.as_mut() {
+                    ed.cycle_focus(shift_down);
+                }
+                shared.invalidate_all();
+            }
+            x if x == VK_BACK.0 => {
+                let changed = shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.backspace());
+                if changed {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == b'A' as u16 && ctrl_down => {
+                if let Some(ed) = shared.session.size_editor.as_mut() {
+                    ed.select_all();
+                }
+                shared.invalidate_all();
+            }
+            x if x == VK_UP.0 => {
+                let step = if shift_down { 10 } else { 1 };
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.step_focused(step))
+                {
+                    shared.invalidate_all();
+                }
+            }
+            x if x == VK_DOWN.0 => {
+                let step = if shift_down { -10 } else { -1 };
+                if shared
+                    .session
+                    .size_editor
+                    .as_mut()
+                    .is_some_and(|e| e.step_focused(step))
+                {
+                    shared.invalidate_all();
                 }
             }
             _ => {}
