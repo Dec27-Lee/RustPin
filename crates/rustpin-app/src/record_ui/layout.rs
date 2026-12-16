@@ -356,7 +356,13 @@ pub(super) fn render_record_bar(
                         view.phase != RecordPhase::Idle,
                         m,
                     );
-                    let fps = FPS_PRESETS[view.fps_idx];
+                    let fmt = RecordFormat::ALL[view.format_idx];
+                    // GIF 实际按 15fps 采集，按钮显示真实值，避免和记住的 MP4 帧率混淆。
+                    let fps = if fmt == RecordFormat::Gif {
+                        FPS_PRESETS[view.fps_idx].min(15)
+                    } else {
+                        FPS_PRESETS[view.fps_idx]
+                    };
                     let color = if view.phase != RecordPhase::Idle {
                         TEXT_HINT
                     } else if popup_open {
