@@ -1332,18 +1332,36 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     let s = ctx.scale();
     let ix = ctx.inner_x();
     let right_edge = ctx.content_x + ctx.content_w - pt.card_pad_x;
-
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 5;
+    let hero_h = pt.card_pad_y * 2 + pt.row_h * 2;
     draw_panel_card(
         ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, hero_h as u32),
         pt,
     );
-    let mut ry = cy + pt.card_pad_y;
-
-    // 1. 当前版本（右侧胶囊展示当前版本号，有新版本时并排显示绿底提醒徽标）
+    let hero_y = cy + pt.card_pad_y;
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: hero_y,
+        width: (right_edge - ix - 150).max(100),
+        height: pt.row_h,
+        text: "RustPin".into(),
+        style: TextStyle::UiTitle,
+        align: TextAlign::Left,
+        color: TOOLBAR_ICON,
+    });
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: hero_y + pt.row_h,
+        width: (right_edge - ix - 8).max(100),
+        height: pt.row_h,
+        text: "轻巧、顺手的截图与贴图工具".into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Left,
+        color: TEXT_HINT,
+    });
+    // 版本徽标靠右呈现，更新可用时在同一区域追加提示。
     let badge_h = (28.0 * s).round() as i32;
-    let badge_y = ry + (pt.row_h - badge_h) / 2;
+    let badge_y = hero_y + (pt.row_h * 2 - badge_h) / 2;
     let mut badge_right = right_edge;
     if let Some(latest) = view.update_available {
         let upd_tag = format!("可更新至 {latest}");
@@ -1364,7 +1382,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         });
         badge_right = brc.x - (8.0 * s).round() as i32;
     }
-    let ver_label = format!("RustPin v{CURRENT_VERSION}");
+    let ver_label = format!("v{CURRENT_VERSION}");
     let ver_tw = measure_text_width(&ver_label, TextStyle::MonoSemibold, s).ceil() as i32;
     let ver_w = ver_tw + (22.0 * s).round() as i32;
     let ver_rc = PhysicalRect::new(badge_right - ver_w, badge_y, ver_w as u32, badge_h as u32);
@@ -1382,18 +1400,15 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         align: TextAlign::Center,
         color: TOOLBAR_ICON,
     });
-    ctx.texts.push(TextRun {
-        x: ix,
-        y: ry,
-        width: (ver_rc.x - ix - (12.0 * s).round() as i32).max(80),
-        height: pt.row_h,
-        text: "当前版本".into(),
-        style: TextStyle::UiBody,
-        align: TextAlign::Left,
-        color: TOOLBAR_ICON,
-    });
-    ctx.draw_row_divider(ry, pt.row_h);
-    ry += pt.row_h;
+    let gap = (12.0 * s).round() as i32;
+    let card_y = cy + hero_h + gap;
+    let card_h = pt.card_pad_y * 2 + pt.row_h * 5;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, card_y, ctx.content_w as u32, card_h as u32),
+        pt,
+    );
+    let mut ry = card_y + pt.card_pad_y;
 
     // 2. 检测更新源
     ctx.dropdown_row(
@@ -1527,7 +1542,20 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     ctx.draw_row_divider(ry, pt.row_h);
     ry += pt.row_h;
 
-    // 5. 导出诊断日志（便于反馈与排查问题）
+    // 开源仓库入口，便于查看源码与发布说明。
+    ctx.action_row(
+        ry,
+        "开源项目与版本发布",
+        "GitHub 仓库",
+        108.0,
+        ButtonVariant::Secondary,
+        false,
+        ControlId::OpenRepository,
+        true,
+    );
+    ry += pt.row_h;
+
+    // 导出诊断日志（便于反馈与排查问题）
     ctx.action_row(
         ry,
         "诊断日志",
@@ -1539,5 +1567,5 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         false,
     );
 
-    cy + card_h
+    card_y + card_h
 }

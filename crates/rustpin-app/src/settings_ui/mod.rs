@@ -305,6 +305,7 @@ pub(super) enum ControlId {
     ExportLog,
     OpenConfigDir,
     OpenSaveDir,
+    OpenRepository,
     AutoDetectLocalOcr,
     TestAiOcr,
     CheckUpdate,
@@ -1652,6 +1653,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             let dir = PathBuf::from(&st.config.save_dir);
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = Command::new("explorer").arg(dir).spawn();
+                        }
+                        Some((ControlId::OpenRepository, _)) => {
+                            st.open_dropdown = None;
+                            let _ = Command::new("explorer")
+                                .arg("https://github.com/just4pepsi/RustPin")
+                                .spawn();
                         }
                         Some((ControlId::AutoDetectLocalOcr, _)) => {
                             st.open_dropdown = None;
