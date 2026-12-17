@@ -478,13 +478,6 @@ impl AppController {
                 self.archive_capture(&cropped, "复制", true);
                 match write_image_to_clipboard(&cropped) {
                     Ok(()) => {
-                        if quick_copy {
-                            toast::show_pill_toast(format!(
-                                "已复制到剪贴板 · {} × {}",
-                                cropped.width(),
-                                cropped.height()
-                            ));
-                        }
                         info!(
                             width = cropped.width(),
                             height = cropped.height(),
