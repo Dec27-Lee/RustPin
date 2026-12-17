@@ -1,7 +1,7 @@
 use std::mem::size_of;
 use std::ptr::null_mut;
 
-use windows::core::PCWSTR;
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -33,6 +33,8 @@ pub const CMD_TOGGLE_PINS: usize = 1008;
 pub const CMD_UPDATE: usize = 1009;
 pub const CMD_IGNORE_UPDATE: usize = 1010;
 pub const CMD_DISABLE_UPDATE_NOTIFY: usize = 1011;
+pub const CMD_DELAYED_CAPTURE_BASE: usize = 1012;
+pub const CAPTURE_DELAY_SECONDS: [u32; 3] = [3, 5, 10];
 pub const CMD_RECENT_COLOR_BASE: usize = 1100;
 
 pub struct TrayIcon {
@@ -195,6 +197,20 @@ impl TrayIcon {
             let exit_label: Vec<u16> = "退出\0".encode_utf16().collect();
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE, PCWSTR(capture_label.as_ptr()));
+            if let Ok(delay_menu) = CreatePopupMenu() {
+                for (index, seconds) in CAPTURE_DELAY_SECONDS.iter().enumerate() {
+                    let label = HSTRING::from(format!("{seconds} 秒"));
+                    let _ = AppendMenuW(
+                        delay_menu,
+                        MF_STRING,
+                        CMD_DELAYED_CAPTURE_BASE + index,
+                        &label,
+                    );
+                }
+                if AppendMenuW(menu, MF_POPUP, delay_menu.0 as usize, w!("延迟截图")).is_err() {
+                    let _ = DestroyMenu(delay_menu);
+                }
+            }
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

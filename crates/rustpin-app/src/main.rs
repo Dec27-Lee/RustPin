@@ -29,17 +29,18 @@ mod updater;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustpin_capture::capture_desktop;
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{
     enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, is_capture_hotkey_id,
     save_png_with_dialog, write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration,
-    PlatformError, SingleInstance, TrayIcon, CMD_CAPTURE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT,
-    CMD_HISTORY, CMD_IGNORE_UPDATE, CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN,
-    CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID,
-    HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    PlatformError, SingleInstance, TrayIcon, CAPTURE_DELAY_SECONDS, CMD_CAPTURE,
+    CMD_DELAYED_CAPTURE_BASE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT, CMD_HISTORY, CMD_IGNORE_UPDATE,
+    CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS,
+    CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID, HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID,
+    WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -55,6 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_IDLE_MAINTENANCE: usize = 0x4101;
 const IDLE_MAINTENANCE_MS: u32 = 60_000;
 const TIMER_BG_UPDATE_CHECK: usize = 0x4102;
+const TIMER_DELAYED_CAPTURE: usize = 0x4103;
 const BG_UPDATE_CHECK_DELAY_MS: u32 = 6_000;
 const WM_BG_UPDATE_DONE: u32 = WM_USER + 140;
 const WM_OPEN_UPDATE_SETTINGS: u32 = WM_USER + 141;
@@ -74,6 +76,7 @@ struct AppController {
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
+    delayed_capture_at: Option<Instant>,
     overlay_quick_copy: bool,
     editing_pin: Option<HWND>,
     config: AppConfig,
@@ -304,7 +307,23 @@ impl AppController {
         self.start_capture_with_mode(false);
     }
 
+    /// 延时结束后再采集桌面，给用户留出打开目标菜单或弹窗的时间。
+    fn schedule_delayed_capture(&mut self, seconds: u32) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
+        if unsafe { SetTimer(self.hwnd, TIMER_DELAYED_CAPTURE, seconds * 1_000, None) } == 0 {
+            error!("failed to schedule delayed capture");
+            return;
+        }
+        self.delayed_capture_at = Some(deadline);
+    }
+
     fn start_capture_with_mode(&mut self, quick_copy_mode: bool) {
+        if self.delayed_capture_at.take().is_some() {
+            let _ = unsafe { KillTimer(self.hwnd, TIMER_DELAYED_CAPTURE) };
+        }
         if self.overlay.is_some() {
             return;
         }
@@ -651,6 +670,7 @@ fn run_app() -> Result<(), PlatformError> {
         pin_hotkey,
         toggle_pins_hotkey,
         overlay: None,
+        delayed_capture_at: None,
         overlay_quick_copy: false,
         editing_pin: None,
         config,
@@ -686,6 +706,7 @@ fn run_app() -> Result<(), PlatformError> {
 
         let _ = KillTimer(hwnd, TIMER_IDLE_MAINTENANCE);
         let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
+        let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(controller_ptr));
@@ -755,6 +776,24 @@ unsafe extern "system" fn controller_wnd_proc(
                     None => toast::show_toast(notice.title, notice.subtitle, None),
                 }
                 memory::reclaim_after_transient_close();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_DELAYED_CAPTURE => {
+            let mut c = controller.borrow_mut();
+            // 重设定时器后，队列里可能还留着前一次的 WM_TIMER。
+            if let Some(deadline) = c.delayed_capture_at {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    c.start_capture();
+                } else {
+                    SetTimer(
+                        hwnd,
+                        TIMER_DELAYED_CAPTURE,
+                        remaining.as_millis() as u32 + 1,
+                        None,
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -875,6 +914,13 @@ unsafe extern "system" fn controller_wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 CMD_CAPTURE => controller.borrow_mut().start_capture(),
+                c if (CMD_DELAYED_CAPTURE_BASE
+                    ..CMD_DELAYED_CAPTURE_BASE + CAPTURE_DELAY_SECONDS.len())
+                    .contains(&c) =>
+                {
+                    let seconds = CAPTURE_DELAY_SECONDS[c - CMD_DELAYED_CAPTURE_BASE];
+                    controller.borrow_mut().schedule_delayed_capture(seconds);
+                }
                 CMD_PIN_CLIPBOARD => {
                     if let Err(err) = crate::pin::pin_from_clipboard() {
                         error!("failed to pin clipboard: {err}");
