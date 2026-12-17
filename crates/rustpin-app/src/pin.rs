@@ -4,7 +4,7 @@
 //! - 默认采用 PixPin 风格紧贴截图边缘的 `1px` 主题蓝细边框 + 柔和蓝色外发光阴影，
 //!   零多余白边留白，在深色代码编辑器与浅色网页上均能清晰浮出原画面，
 //!   同时保证复制/保存/OCR/二次标注始终输出 100% 原始像素；
-//! - 支持滚轮平滑缩放（20%–500%）、`Ctrl+滚轮` 调透明度、右键旋转/镜像/折叠/置顶/鼠标穿透，
+//! - 支持滚轮平滑缩放（20%–500%）、右键菜单或 `Ctrl+滚轮` 调透明度、右键旋转/镜像/折叠/置顶/鼠标穿透，
 //!   以及与设置中心联动的「外观风格 / 双击行为 / 默认置顶」偏好配置。
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use rustpin_platform::{
     write_text_to_clipboard, ClipboardContent,
 };
 use tracing::{error, info};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
@@ -35,9 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
     LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED,
@@ -69,6 +69,10 @@ const CMD_PIN_CLICK_THROUGH: u32 = 2011;
 const CMD_PIN_RESTORE_LAST: u32 = 2012;
 const CMD_PIN_HIDE_ALL: u32 = 2013;
 const CMD_PIN_CLOSE: u32 = 2014;
+const CMD_PIN_OPACITY_BASE: u32 = 2100;
+const MIN_PIN_OPACITY: u8 = 20;
+const MAX_PIN_OPACITY: u8 = 100;
+const PIN_OPACITY_STEP: u8 = 10;
 
 static REGISTER_PIN_CLASS: Once = Once::new();
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -290,7 +294,7 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
     let state = Box::new(PinState {
         frame,
         scale: 1.0,
-        opacity: 255,
+        opacity: MAX_PIN_OPACITY,
         collapsed: false,
         topmost: prefs.default_topmost,
         elevated_card: prefs.elevated_card,
@@ -402,9 +406,7 @@ pub fn disable_all_click_through() {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT.0) as i32);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
                 if !ptr.is_null() {
-                    let state = &mut *ptr;
-                    state.opacity = 255;
-                    present_layered_pin(hwnd, state, None);
+                    present_layered_pin(hwnd, &*ptr, None);
                 }
             }
         }
@@ -467,6 +469,10 @@ unsafe extern "system" fn pin_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_RBUTTONUP {
+        show_pin_context_menu(hwnd, ptr);
+        return LRESULT(0);
     }
     let state = &mut *ptr;
 
@@ -533,17 +539,19 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
-            show_pin_context_menu(hwnd, state);
-            LRESULT(0)
-        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
+            if delta == 0 {
+                return LRESULT(0);
+            }
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             if ctrl {
-                let step = if delta > 0 { 25i32 } else { -25i32 };
-                state.opacity = (state.opacity as i32 + step).clamp(51, 255) as u8;
-                present_layered_pin(hwnd, state, None);
+                let opacity = if delta > 0 {
+                    (state.opacity + PIN_OPACITY_STEP).min(MAX_PIN_OPACITY)
+                } else {
+                    (state.opacity - PIN_OPACITY_STEP).max(MIN_PIN_OPACITY)
+                };
+                set_pin_opacity(hwnd, state, opacity);
             } else if !state.collapsed {
                 let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
                 state.scale = (state.scale * factor).clamp(0.2, 5.0);
@@ -605,17 +613,21 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 }
 
-unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
+unsafe fn show_pin_context_menu(hwnd: HWND, ptr: *mut PinState) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
 
-    let collapse_label = if state.collapsed {
+    let (collapsed, topmost, opacity) = {
+        let state = &*ptr;
+        (state.collapsed, state.topmost, state.opacity)
+    };
+    let collapse_label = if collapsed {
         w!("展开原尺寸")
     } else {
         w!("折叠为缩略图")
     };
-    let topmost_flag = if state.topmost {
+    let topmost_flag = if topmost {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING | MF_UNCHECKED
@@ -646,27 +658,7 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
         CMD_PIN_ANNOTATE as usize,
         w!("编辑标注 (E)"),
     );
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_PIN_ROTATE_CW as usize,
-        w!("顺时针旋转 90° (R)"),
-    );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_PIN_ROTATE_CCW as usize,
-        w!("逆时针旋转 90° (Shift+R)"),
-    );
-    let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_FLIP_H as usize, w!("水平镜像 (H)"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_FLIP_V as usize, w!("垂直镜像 (V)"));
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_PIN_RESET_VIEW as usize,
-        w!("还原 100% 与不透明 (0)"),
-    );
+    append_image_processing_menu(menu, opacity);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, topmost_flag, CMD_PIN_TOPMOST as usize, w!("窗口置顶"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_COLLAPSE as usize, collapse_label);
@@ -714,7 +706,18 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
     .0 as u32;
     let _ = DestroyMenu(menu);
 
+    // 菜单的消息循环可能关闭贴图，处理命令前确认原窗口状态仍然有效。
+    if cmd == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+        return;
+    }
+    let state = &mut *ptr;
     match cmd {
+        cmd if (CMD_PIN_OPACITY_BASE + u32::from(MIN_PIN_OPACITY)
+            ..=CMD_PIN_OPACITY_BASE + u32::from(MAX_PIN_OPACITY))
+            .contains(&cmd) =>
+        {
+            set_pin_opacity(hwnd, state, (cmd - CMD_PIN_OPACITY_BASE) as u8);
+        }
         CMD_PIN_COPY => copy_pin(state),
         CMD_PIN_SAVE => save_pin(hwnd, state),
         CMD_PIN_OCR => ocr_pin(state),
@@ -738,6 +741,53 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
             let _ = DestroyWindow(hwnd);
         }
         _ => {}
+    }
+}
+
+unsafe fn append_image_processing_menu(parent: HMENU, opacity: u8) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    for (command, label) in [
+        (CMD_PIN_ROTATE_CW, w!("顺时针旋转 90° (R)")),
+        (CMD_PIN_ROTATE_CCW, w!("逆时针旋转 90° (Shift+R)")),
+        (CMD_PIN_FLIP_H, w!("水平镜像 (H)")),
+        (CMD_PIN_FLIP_V, w!("垂直镜像 (V)")),
+    ] {
+        let _ = AppendMenuW(menu, MF_STRING, command as usize, label);
+    }
+    if let Ok(opacity_menu) = CreatePopupMenu() {
+        for percent in (MIN_PIN_OPACITY..=MAX_PIN_OPACITY)
+            .step_by(PIN_OPACITY_STEP.into())
+            .rev()
+        {
+            let label = HSTRING::from(format!("{percent}%"));
+            let checked = if percent == opacity {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                opacity_menu,
+                MF_STRING | checked,
+                (CMD_PIN_OPACITY_BASE + u32::from(percent)) as usize,
+                &label,
+            );
+        }
+        let label = HSTRING::from(format!("不透明度 {opacity}%（Ctrl + 滚轮）"));
+        if AppendMenuW(menu, MF_POPUP, opacity_menu.0 as usize, &label).is_err() {
+            let _ = DestroyMenu(opacity_menu);
+        }
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_PIN_RESET_VIEW as usize,
+        w!("还原缩放与不透明度 (0)"),
+    );
+    if AppendMenuW(parent, MF_POPUP, menu.0 as usize, w!("图像处理")).is_err() {
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -824,9 +874,16 @@ pub fn post_annotation_request(hwnd: HWND, frame: CapturedFrame) -> windows::cor
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {
     state.scale = 1.0;
-    state.opacity = 255;
+    state.opacity = MAX_PIN_OPACITY;
     state.collapsed = false;
     resize_centered(hwnd, state);
+}
+
+unsafe fn set_pin_opacity(hwnd: HWND, state: &mut PinState, opacity: u8) {
+    if state.opacity != opacity {
+        state.opacity = opacity;
+        present_layered_pin(hwnd, state, None);
+    }
 }
 
 unsafe fn toggle_pin_topmost(hwnd: HWND, state: &mut PinState) {
@@ -866,7 +923,6 @@ fn save_pin(hwnd: HWND, state: &PinState) {
 unsafe fn enable_click_through(hwnd: HWND, state: &mut PinState) {
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT.0) as i32);
-    state.opacity = state.opacity.min(178);
     state.hovered = false;
     present_layered_pin(hwnd, state, None);
     CLICK_THROUGH_HWNDS.with(|v| v.borrow_mut().push(hwnd));
@@ -1044,10 +1100,17 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
             cy: win_h,
         };
         let src_pt = POINT { x: 0, y: 0 };
+        // 穿透时临时降低显示不透明度，解除穿透后沿用用户选择的数值。
+        let click_through = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) != 0;
+        let opacity = if click_through {
+            state.opacity.min(70)
+        } else {
+            state.opacity
+        };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: state.opacity,
+            SourceConstantAlpha: (u16::from(opacity) * 255 / 100) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
