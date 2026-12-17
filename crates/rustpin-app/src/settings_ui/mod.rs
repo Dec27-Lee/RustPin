@@ -260,6 +260,7 @@ pub struct ActiveHotkeys {
     pub capture: String,
     pub capture_extra: Vec<Option<String>>,
     pub quick_copy: Option<String>,
+    pub delayed_capture: Option<String>,
     pub pin: Option<String>,
     pub toggle_pins: Option<String>,
 }
@@ -270,6 +271,7 @@ pub(super) enum HotkeyTarget {
     CaptureExtra(usize),
     NewCaptureExtra,
     QuickCopy,
+    DelayedCapture,
     Pin,
     TogglePins,
 }
@@ -1599,6 +1601,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                         persist_config(st, "已恢复默认快捷键", false);
                                     }
                                 }
+                                HotkeyTarget::DelayedCapture => {
+                                    if !st.config.hotkey_delayed_capture.is_empty() {
+                                        st.config.hotkey_delayed_capture.clear();
+                                        persist_config(st, "已清除延迟截图快捷键", false);
+                                    }
+                                }
                                 HotkeyTarget::QuickCopy => {
                                     if !st.config.hotkey_quick_copy.is_empty() {
                                         st.config.hotkey_quick_copy.clear();
@@ -1866,6 +1874,7 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
                                 }
                             }
                             HotkeyTarget::QuickCopy => st.config.hotkey_quick_copy = formatted,
+                            HotkeyTarget::DelayedCapture => st.config.hotkey_delayed_capture = formatted,
                             HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
                             HotkeyTarget::TogglePins => st.config.hotkey_toggle_pins = formatted,
                         }
@@ -2272,6 +2281,11 @@ fn is_hotkey_taken(cfg: &AppConfig, candidate: &str, exclude: HotkeyTarget) -> b
     if exclude != HotkeyTarget::QuickCopy
         && canonical_hotkey_label(&cfg.hotkey_quick_copy, DEFAULT_QUICK_COPY_HOTKEY)
             .eq_ignore_ascii_case(candidate)
+    {
+        return true;
+    }
+    if exclude != HotkeyTarget::DelayedCapture
+        && canonical_hotkey_label(&cfg.hotkey_delayed_capture, "").eq_ignore_ascii_case(candidate)
     {
         return true;
     }

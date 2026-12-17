@@ -39,12 +39,13 @@ use rustpin_platform::{
     PlatformError, SingleInstance, TrayIcon, CAPTURE_DELAY_SECONDS, CMD_CAPTURE,
     CMD_DELAYED_CAPTURE_BASE, CMD_DISABLE_UPDATE_NOTIFY, CMD_EXIT, CMD_HISTORY, CMD_IGNORE_UPDATE,
     CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS,
-    CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_PIN_ID, HOTKEY_QUICK_COPY_ID, HOTKEY_TOGGLE_PINS_ID,
-    WM_TRAY_ICON,
+    CMD_UNTHRU_PINS, CMD_UPDATE, HOTKEY_DELAYED_CAPTURE_ID, HOTKEY_PIN_ID, HOTKEY_QUICK_COPY_ID,
+    HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -73,6 +74,7 @@ struct AppController {
     capture_hotkey: Option<HotKeyRegistration>,
     capture_extra_hotkeys: Vec<Option<HotKeyRegistration>>,
     quick_copy_hotkey: Option<HotKeyRegistration>,
+    delayed_capture_hotkey: Option<HotKeyRegistration>,
     pin_hotkey: Option<HotKeyRegistration>,
     toggle_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
@@ -139,6 +141,10 @@ impl AppController {
                 .as_ref()
                 .map(|h| h.label().to_string()),
             pin: self.pin_hotkey.as_ref().map(|h| h.label().to_string()),
+            delayed_capture: self
+                .delayed_capture_hotkey
+                .as_ref()
+                .map(|h| h.label().to_string()),
             toggle_pins: self
                 .toggle_pins_hotkey
                 .as_ref()
@@ -183,6 +189,7 @@ impl AppController {
         self.capture_hotkey = None;
         self.capture_extra_hotkeys.clear();
         self.quick_copy_hotkey = None;
+        self.delayed_capture_hotkey = None;
         self.pin_hotkey = None;
         self.toggle_pins_hotkey = None;
 
@@ -204,6 +211,18 @@ impl AppController {
             Err(err) => {
                 warn!("failed to bind quick-copy hotkey: {err}");
                 any_conflict = true;
+            }
+        }
+        if !self.config.hotkey_delayed_capture.trim().is_empty() {
+            match HotKeyRegistration::register_delayed_capture(
+                self.hwnd,
+                &self.config.hotkey_delayed_capture,
+            ) {
+                Ok(reg) => self.delayed_capture_hotkey = Some(reg),
+                Err(err) => {
+                    warn!("failed to bind delayed-capture hotkey: {err}");
+                    any_conflict = true;
+                }
             }
         }
         match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
@@ -231,6 +250,7 @@ impl AppController {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
             || self.config.hotkey_capture_extra != next.hotkey_capture_extra
             || self.config.hotkey_quick_copy != next.hotkey_quick_copy
+            || self.config.hotkey_delayed_capture != next.hotkey_delayed_capture
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
         let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
@@ -314,17 +334,24 @@ impl AppController {
         if self.overlay.is_some() {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
-        if unsafe { SetTimer(self.hwnd, TIMER_DELAYED_CAPTURE, seconds * 1_000, None) } == 0 {
+        let duration = Duration::from_secs(u64::from(seconds));
+        let deadline = Instant::now() + duration;
+        if unsafe { SetTimer(self.hwnd, TIMER_DELAYED_CAPTURE, 32, None) } == 0 {
             error!("failed to schedule delayed capture");
             return;
         }
         self.delayed_capture_at = Some(deadline);
+        toast::hide_capture_feedback();
+        toast::show_capture_delay(deadline, duration);
     }
 
     fn start_capture_with_mode(&mut self, quick_copy_mode: bool) {
         if self.delayed_capture_at.take().is_some() {
             let _ = unsafe { KillTimer(self.hwnd, TIMER_DELAYED_CAPTURE) };
+        }
+        if toast::hide_capture_feedback() {
+            // 等待桌面合成移除浮层，再采集屏幕。
+            let _ = unsafe { DwmFlush() };
         }
         if self.overlay.is_some() {
             return;
@@ -651,6 +678,11 @@ fn run_app() -> Result<(), PlatformError> {
         register_extra_capture_hotkeys(hwnd, &config.hotkey_capture_extra);
     let quick_copy_hotkey =
         HotKeyRegistration::register_quick_copy(hwnd, &config.hotkey_quick_copy).ok();
+    let delayed_capture_hotkey = (!config.hotkey_delayed_capture.trim().is_empty())
+        .then(|| {
+            HotKeyRegistration::register_delayed_capture(hwnd, &config.hotkey_delayed_capture).ok()
+        })
+        .flatten();
     let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
     let toggle_pins_hotkey =
         HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
@@ -672,6 +704,7 @@ fn run_app() -> Result<(), PlatformError> {
         capture_hotkey,
         capture_extra_hotkeys,
         quick_copy_hotkey,
+        delayed_capture_hotkey,
         pin_hotkey,
         toggle_pins_hotkey,
         overlay: None,
@@ -712,6 +745,7 @@ fn run_app() -> Result<(), PlatformError> {
         let _ = KillTimer(hwnd, TIMER_IDLE_MAINTENANCE);
         let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
         let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
+        toast::hide_capture_feedback();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(controller_ptr));
@@ -740,6 +774,9 @@ unsafe extern "system" fn controller_wnd_proc(
             match wparam.0 as i32 {
                 id if is_capture_hotkey_id(id) => controller.borrow_mut().start_capture(),
                 HOTKEY_QUICK_COPY_ID => controller.borrow_mut().trigger_quick_copy_capture(),
+                HOTKEY_DELAYED_CAPTURE_ID => controller
+                    .borrow_mut()
+                    .schedule_delayed_capture(CAPTURE_DELAY_SECONDS[0]),
                 HOTKEY_PIN_ID => {
                     if let Err(err) = crate::pin::pin_from_clipboard() {
                         error!("failed to pin clipboard: {err}");
@@ -786,18 +823,11 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_DELAYED_CAPTURE => {
             let mut c = controller.borrow_mut();
-            // 重设定时器后，队列里可能还留着前一次的 WM_TIMER。
             if let Some(deadline) = c.delayed_capture_at {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if Instant::now() >= deadline {
                     c.start_capture();
                 } else {
-                    SetTimer(
-                        hwnd,
-                        TIMER_DELAYED_CAPTURE,
-                        remaining.as_millis() as u32 + 1,
-                        None,
-                    );
+                    toast::refresh_capture_delay();
                 }
             }
             LRESULT(0)

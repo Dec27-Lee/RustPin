@@ -464,6 +464,16 @@ const PILL_MS: u32 = 2000;
 const COPY_FEEDBACK_MS: u32 = 1000;
 static REGISTER_PILL: Once = Once::new();
 
+#[derive(Clone, Copy)]
+enum PillKind {
+    Text,
+    Copied(Instant),
+    CaptureDelay {
+        deadline: Instant,
+        duration: Duration,
+    },
+}
+
 struct PillState {
     hwnd: HWND,
     width: i32,
@@ -472,20 +482,28 @@ struct PillState {
     text: String,
     fonts: FontSet,
     bgra: Vec<u8>,
-    copied_at: Option<Instant>,
+    kind: PillKind,
 }
 
 thread_local! {
     static ACTIVE_PILL: RefCell<Option<PillState>> = const { RefCell::new(None) };
+    static CAPTURE_DELAY_PILL: RefCell<Option<PillState>> = const { RefCell::new(None) };
 }
 
 fn close_pill() {
-    let old = ACTIVE_PILL.with(|slot| slot.borrow_mut().take());
+    close_pill_in(&ACTIVE_PILL);
+}
+
+fn close_pill_in(slot: &'static std::thread::LocalKey<RefCell<Option<PillState>>>) -> bool {
+    let old = slot.with(|slot| slot.borrow_mut().take());
     if let Some(st) = old {
         unsafe {
             let _ = KillTimer(st.hwnd, PILL_TIMER);
             let _ = DestroyWindow(st.hwnd);
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -498,16 +516,56 @@ pub fn show_pill_toast(text: String) {
 /// 同 [`show_pill_toast`]，但可指定停留时长（毫秒）。
 /// 用于「正在保存…」这类要等后台完成后才替换的进度提示。
 pub fn show_pill_toast_ms(text: String, ms: u32) {
-    show_pill(text, ms, false);
+    show_pill(text, ms, PillKind::Text);
 }
 
 /// 截图成功后显示短暂的勾选动画，并让鼠标继续操作底下的窗口。
 pub fn show_capture_copied() {
-    show_pill("已复制到剪贴板".into(), COPY_FEEDBACK_MS, true);
+    show_pill(
+        "已复制到剪贴板".into(),
+        COPY_FEEDBACK_MS,
+        PillKind::Copied(Instant::now()),
+    );
 }
 
-fn show_pill(text: String, ms: u32, copied: bool) {
-    close_pill();
+/// 在鼠标所在屏幕的中上方显示延迟截图进度。
+pub fn show_capture_delay(deadline: Instant, duration: Duration) {
+    show_pill(
+        "延迟截图".into(),
+        0,
+        PillKind::CaptureDelay { deadline, duration },
+    );
+}
+
+pub fn refresh_capture_delay() {
+    let hwnd = CAPTURE_DELAY_PILL.with(|slot| slot.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+pub fn hide_capture_feedback() -> bool {
+    let closed_delay = close_pill_in(&CAPTURE_DELAY_PILL);
+    let copied = ACTIVE_PILL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| matches!(st.kind, PillKind::Copied(_)))
+    });
+    (copied && close_pill_in(&ACTIVE_PILL)) || closed_delay
+}
+
+fn show_pill(text: String, ms: u32, kind: PillKind) {
+    let countdown = matches!(kind, PillKind::CaptureDelay { .. });
+    let copied = matches!(kind, PillKind::Copied(_));
+    let capture_feedback = copied || countdown;
+    let slot = if countdown {
+        &CAPTURE_DELAY_PILL
+    } else {
+        &ACTIVE_PILL
+    };
+    close_pill_in(slot);
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
@@ -524,22 +582,28 @@ fn show_pill(text: String, ms: u32, copied: bool) {
         }
     });
 
-    let (work, scale) = if copied {
+    let (work, scale) = if capture_feedback {
         capture_feedback_area()
     } else {
         (primary_work_area(), window_scale_factor(HWND::default()))
     };
     let padding = if copied { 72.0 } else { 44.0 };
-    let width = ((text.chars().count() as f32 * 16.0 + padding) * scale).round() as i32;
-    let height = (42.0 * scale).round() as i32;
+    let width_dp = if countdown {
+        244.0
+    } else {
+        text.chars().count() as f32 * 16.0 + padding
+    };
+    let height_dp = if countdown { 56.0 } else { 42.0 };
+    let width = (width_dp * scale).round() as i32;
+    let height = (height_dp * scale).round() as i32;
     let x = work.left + (work.right - work.left - width) / 2;
-    let y = if copied {
+    let y = if capture_feedback {
         work.top + (44.0 * scale).round() as i32
     } else {
         work.top + (work.bottom - work.top - height) / 2
     };
     let mut styles = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    if copied {
+    if capture_feedback {
         styles |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
     }
 
@@ -562,7 +626,12 @@ fn show_pill(text: String, ms: u32, copied: bool) {
         return;
     };
 
-    apply_rounded_window_region(hwnd, width, height, (height / 2).max(1));
+    let radius = if countdown {
+        (16.0 * scale).round() as i32
+    } else {
+        height / 2
+    };
+    apply_rounded_window_region(hwnd, width, height, radius.max(1));
     let state = PillState {
         hwnd,
         width,
@@ -571,18 +640,23 @@ fn show_pill(text: String, ms: u32, copied: bool) {
         text,
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
-        copied_at: copied.then(Instant::now),
+        kind,
     };
-    ACTIVE_PILL.with(|slot| *slot.borrow_mut() = Some(state));
+    slot.with(|slot| *slot.borrow_mut() = Some(state));
     unsafe {
-        if copied {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 80, LWA_ALPHA);
+        if capture_feedback {
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                COLORREF(0),
+                if copied { 80 } else { 255 },
+                LWA_ALPHA,
+            );
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
         let interval = if copied { 16 } else { ms.max(200) };
-        if SetTimer(hwnd, PILL_TIMER, interval, None) == 0 {
-            close_pill();
+        if !countdown && SetTimer(hwnd, PILL_TIMER, interval, None) == 0 {
+            close_pill_in(slot);
         }
     }
 }
@@ -626,15 +700,15 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
     if st.bgra.len() < (w as usize) * (h as usize) * 4 {
         st.bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     }
-    {
+    let copied = matches!(st.kind, PillKind::Copied(_));
+    let (text, text_y) = {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        // 深色中性底：在浅色和深色背景上都清晰，也不会像白卡片那样抢眼。
         surface.fill_rounded_rect(
             PhysicalRect::new(0, 0, w as u32, h as u32),
-            h as f32 * 0.5,
+            0.0,
             Rgba::new(0x22, 0x22, 0x26, 0xFF),
         );
-        if st.copied_at.is_some() {
+        if copied {
             draw_checkmark_icon(
                 &mut surface,
                 24.0 * s,
@@ -643,18 +717,45 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
                 SUCCESS_GREEN,
             );
         }
-    }
-    let text_inset = if st.copied_at.is_some() {
-        (27.0 * s).round() as i32
-    } else {
-        0
+        if let PillKind::CaptureDelay { deadline, duration } = st.kind {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let fraction = (remaining.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+            let inset = (20.0 * s).round() as i32;
+            let bar_y = (37.0 * s).round() as i32;
+            let bar_h = (4.0 * s).round().max(1.0) as u32;
+            let bar_w = (w - inset * 2) as u32;
+            let radius = bar_h as f32 / 2.0;
+            surface.fill_rounded_rect(
+                PhysicalRect::new(inset, bar_y, bar_w, bar_h),
+                radius,
+                Rgba::new(68, 68, 76, 255),
+            );
+            let filled = (bar_w as f32 * fraction).round() as u32;
+            if filled > 0 {
+                surface.fill_rounded_rect(
+                    PhysicalRect::new(inset, bar_y, filled, bar_h),
+                    radius,
+                    ACCENT,
+                );
+            }
+            (
+                format!("{} · {} 秒", st.text, remaining.as_secs_f32().ceil() as u32),
+                (8.0 * s).round() as i32,
+            )
+        } else {
+            (
+                st.text.clone(),
+                ((h as f32 - 21.0 * s) * 0.5).round() as i32,
+            )
+        }
     };
+    let text_inset = if copied { (27.0 * s).round() as i32 } else { 0 };
     let texts = vec![TextRun {
         x: text_inset,
-        y: ((h as f32 - 21.0 * s) * 0.5).round() as i32,
+        y: text_y,
         width: w - text_inset,
         height: (21.0 * s).round() as i32,
-        text: st.text.clone(),
+        text,
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Center,
         color: WHITE,
@@ -670,10 +771,12 @@ unsafe extern "system" fn pill_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCHITTEST
-            if ACTIVE_PILL.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .is_some_and(|st| st.copied_at.is_some())
+            if [&ACTIVE_PILL, &CAPTURE_DELAY_PILL].into_iter().any(|slot| {
+                slot.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.hwnd == hwnd && !matches!(st.kind, PillKind::Text))
+                })
             }) =>
         {
             LRESULT(HTTRANSPARENT as isize)
@@ -682,11 +785,13 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            ACTIVE_PILL.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    render_pill(st, hdc);
-                }
-            });
+            for slot in [&ACTIVE_PILL, &CAPTURE_DELAY_PILL] {
+                slot.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut().filter(|st| st.hwnd == hwnd) {
+                        render_pill(st, hdc);
+                    }
+                });
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -695,7 +800,10 @@ unsafe extern "system" fn pill_wnd_proc(
                 slot.borrow()
                     .as_ref()
                     .filter(|st| st.hwnd == hwnd)
-                    .map(|st| st.copied_at.map(|start| start.elapsed()))
+                    .map(|st| match st.kind {
+                        PillKind::Copied(start) => Some(start.elapsed()),
+                        _ => None,
+                    })
             });
             match elapsed {
                 Some(Some(elapsed))

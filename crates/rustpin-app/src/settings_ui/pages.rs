@@ -1011,6 +1011,24 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         action_enabled: !cfg.hotkey_quick_copy.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::DelayedCapture,
+        label: format!(
+            "延迟截图（{} 秒）",
+            rustpin_platform::CAPTURE_DELAY_SECONDS[0]
+        ),
+        display: if cfg.hotkey_delayed_capture.is_empty() {
+            "未绑定".into()
+        } else {
+            view.active_hotkeys
+                .delayed_capture
+                .clone()
+                .unwrap_or_else(|| format!("{} (被占用)", cfg.hotkey_delayed_capture))
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::DelayedCapture),
+        action_label: "清除",
+        action_enabled: !cfg.hotkey_delayed_capture.is_empty(),
+    });
+    hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Pin,
         label: "剪贴板一键贴图".into(),
         display: if cfg.hotkey_pin.is_empty() {

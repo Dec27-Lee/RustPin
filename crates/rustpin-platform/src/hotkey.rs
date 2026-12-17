@@ -11,6 +11,7 @@ pub const HOTKEY_CAPTURE_ID: i32 = 1;
 pub const HOTKEY_PIN_ID: i32 = 2;
 pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
 pub const HOTKEY_QUICK_COPY_ID: i32 = 4;
+pub const HOTKEY_DELAYED_CAPTURE_ID: i32 = 5;
 pub const HOTKEY_CAPTURE_EXTRA_BASE_ID: i32 = 100;
 pub const MAX_EXTRA_CAPTURE_HOTKEYS: usize = 5;
 
@@ -251,6 +252,11 @@ impl HotKeyRegistration {
             preferred,
             DEFAULT_QUICK_COPY_HOTKEY,
         )
+    }
+
+    /// 注册用户指定的延迟截图快捷键，空值由调用方视为未绑定。
+    pub fn register_delayed_capture(hwnd: HWND, spec: &str) -> Result<Self, PlatformError> {
+        Self::register_spec(hwnd, HOTKEY_DELAYED_CAPTURE_ID, spec)
     }
 
     /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
