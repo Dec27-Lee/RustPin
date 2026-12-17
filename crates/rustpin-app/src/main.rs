@@ -297,7 +297,9 @@ impl AppController {
     /// 否则进入直拷选区蒙层，框选/点选松手后立即复制到剪贴板且不弹出工具栏。
     fn trigger_quick_copy_capture(&mut self) {
         if let Some(overlay) = &self.overlay {
-            let _ = overlay.confirm_copy();
+            if overlay.confirm_copy() {
+                self.overlay_quick_copy = true;
+            }
             return;
         }
         self.start_capture_with_mode(true);
@@ -497,6 +499,9 @@ impl AppController {
                 self.archive_capture(&cropped, "复制", true);
                 match write_image_to_clipboard(&cropped) {
                     Ok(()) => {
+                        if quick_copy {
+                            toast::show_capture_copied();
+                        }
                         info!(
                             width = cropped.width(),
                             height = cropped.height(),

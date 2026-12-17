@@ -8,19 +8,21 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use rustpin_core::{PhysicalRect, Rgba};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, KillTimer, PostMessageW,
-    RegisterClassW, SetTimer, ShowWindow, SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
+    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, LWA_ALPHA, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -459,6 +461,7 @@ unsafe extern "system" fn toast_wnd_proc(
 const PILL_CLASS: windows::core::PCWSTR = w!("RustPin.PillToastWindow");
 const PILL_TIMER: usize = 1;
 const PILL_MS: u32 = 2000;
+const COPY_FEEDBACK_MS: u32 = 1000;
 static REGISTER_PILL: Once = Once::new();
 
 struct PillState {
@@ -469,6 +472,7 @@ struct PillState {
     text: String,
     fonts: FontSet,
     bgra: Vec<u8>,
+    copied_at: Option<Instant>,
 }
 
 thread_local! {
@@ -494,6 +498,15 @@ pub fn show_pill_toast(text: String) {
 /// 同 [`show_pill_toast`]，但可指定停留时长（毫秒）。
 /// 用于「正在保存…」这类要等后台完成后才替换的进度提示。
 pub fn show_pill_toast_ms(text: String, ms: u32) {
+    show_pill(text, ms, false);
+}
+
+/// 截图成功后显示短暂的勾选动画，并让鼠标继续操作底下的窗口。
+pub fn show_capture_copied() {
+    show_pill("已复制到剪贴板".into(), COPY_FEEDBACK_MS, true);
+}
+
+fn show_pill(text: String, ms: u32, copied: bool) {
     close_pill();
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
@@ -511,16 +524,28 @@ pub fn show_pill_toast_ms(text: String, ms: u32) {
         }
     });
 
-    let work = primary_work_area();
-    let scale = window_scale_factor(HWND::default());
-    let width = ((text.chars().count() as f32 * 16.0 + 44.0) * scale).round() as i32;
+    let (work, scale) = if copied {
+        capture_feedback_area()
+    } else {
+        (primary_work_area(), window_scale_factor(HWND::default()))
+    };
+    let padding = if copied { 72.0 } else { 44.0 };
+    let width = ((text.chars().count() as f32 * 16.0 + padding) * scale).round() as i32;
     let height = (42.0 * scale).round() as i32;
     let x = work.left + (work.right - work.left - width) / 2;
-    let y = work.top + (work.bottom - work.top - height) / 2;
+    let y = if copied {
+        work.top + (44.0 * scale).round() as i32
+    } else {
+        work.top + (work.bottom - work.top - height) / 2
+    };
+    let mut styles = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if copied {
+        styles |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    }
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            styles,
             PILL_CLASS,
             w!("RustPin 提示"),
             WS_POPUP,
@@ -546,13 +571,47 @@ pub fn show_pill_toast_ms(text: String, ms: u32) {
         text,
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
+        copied_at: copied.then(Instant::now),
     };
     ACTIVE_PILL.with(|slot| *slot.borrow_mut() = Some(state));
     unsafe {
+        if copied {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 80, LWA_ALPHA);
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
-        SetTimer(hwnd, PILL_TIMER, ms.max(200), None);
+        let interval = if copied { 16 } else { ms.max(200) };
+        if SetTimer(hwnd, PILL_TIMER, interval, None) == 0 {
+            close_pill();
+        }
     }
+}
+
+fn capture_feedback_area() -> (RECT, f32) {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        if let Ok(monitors) = rustpin_platform::enumerate_monitors() {
+            if let Some(monitor) = monitors.iter().find(|monitor| {
+                let rect = monitor.bounds;
+                cursor.x >= rect.x
+                    && cursor.x < rect.x + rect.width as i32
+                    && cursor.y >= rect.y
+                    && cursor.y < rect.y + rect.height as i32
+            }) {
+                let rect = monitor.bounds;
+                return (
+                    RECT {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.x + rect.width as i32,
+                        bottom: rect.y + rect.height as i32,
+                    },
+                    monitor.dpi as f32 / 96.0,
+                );
+            }
+        }
+    }
+    (primary_work_area(), window_scale_factor(HWND::default()))
 }
 
 /// 立即关闭胶囊提示（如保存完成、结果窗即将弹出时）。
@@ -575,11 +634,25 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
             h as f32 * 0.5,
             Rgba::new(0x22, 0x22, 0x26, 0xFF),
         );
+        if st.copied_at.is_some() {
+            draw_checkmark_icon(
+                &mut surface,
+                24.0 * s,
+                h as f32 / 2.0,
+                22.0 * s,
+                SUCCESS_GREEN,
+            );
+        }
     }
+    let text_inset = if st.copied_at.is_some() {
+        (27.0 * s).round() as i32
+    } else {
+        0
+    };
     let texts = vec![TextRun {
-        x: 0,
+        x: text_inset,
         y: ((h as f32 - 21.0 * s) * 0.5).round() as i32,
-        width: w,
+        width: w - text_inset,
         height: (21.0 * s).round() as i32,
         text: st.text.clone(),
         style: TextStyle::UiBodySemibold,
@@ -596,6 +669,15 @@ unsafe extern "system" fn pill_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST
+            if ACTIVE_PILL.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|st| st.copied_at.is_some())
+            }) =>
+        {
+            LRESULT(HTTRANSPARENT as isize)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -609,7 +691,30 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PILL_TIMER => {
-            close_pill();
+            let elapsed = ACTIVE_PILL.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .filter(|st| st.hwnd == hwnd)
+                    .map(|st| st.copied_at.map(|start| start.elapsed()))
+            });
+            match elapsed {
+                Some(Some(elapsed))
+                    if elapsed < Duration::from_millis(u64::from(COPY_FEEDBACK_MS)) =>
+                {
+                    let ms = elapsed.as_secs_f32() * 1_000.0;
+                    let opacity = (ms / 120.0)
+                        .min((COPY_FEEDBACK_MS as f32 - ms) / 220.0)
+                        .clamp(0.0, 1.0);
+                    let _ = SetLayeredWindowAttributes(
+                        hwnd,
+                        COLORREF(0),
+                        (opacity * 255.0) as u8,
+                        LWA_ALPHA,
+                    );
+                }
+                Some(_) => close_pill(),
+                None => {}
+            }
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
