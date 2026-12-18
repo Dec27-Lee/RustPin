@@ -45,8 +45,9 @@ use crate::theme::{ACCENT, DANGER};
 use self::hud_render::{HudGlyphCache, InputHudOverlay};
 use self::hud_state::{InputHudShared, LowLevelInputHook};
 use self::layout::{
-    render_record_bar, render_record_popup, RecordBarLayout, RecordBarRenderView, RecordBtn,
-    RecordPhase, RecordPopupKind, DELAY_PRESETS, FPS_PRESETS,
+    fps_option_indices, render_record_bar, render_record_popup, RecordBarLayout,
+    RecordBarRenderView, RecordBtn, RecordPhase, RecordPopupKind, DELAY_PRESETS, FPS_PRESETS,
+    GIF_FPS_INDICES,
 };
 use self::worker::{RecorderWorker, WorkerParams};
 
@@ -220,14 +221,25 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let bar_bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let fonts = FontSet::new(scale);
 
-    // 恢复上次选择的容器格式与帧率（首次运行默认 MP4 / 30FPS）。
+    // 恢复上次选择的容器格式、帧率与录制延迟（首次运行默认 MP4 / 30FPS / 3 秒）。
     let saved = crate::config::AppConfig::load();
     let saved_format_idx = usize::from(saved.record_format == "gif");
-    // 帧率只记一套（MP4/GIF 共用）；GIF 的实际采集帧率在 worker 里按上限压到 15。
     let saved_fps_idx = FPS_PRESETS
         .iter()
         .position(|&f| f == saved.record_fps)
         .unwrap_or(2);
+    // GIF 只支持 15/30FPS，旧配置里的 24/60 归一到 15。
+    let saved_fps_idx = if RecordFormat::ALL[saved_format_idx] == RecordFormat::Gif
+        && !GIF_FPS_INDICES.contains(&saved_fps_idx)
+    {
+        0
+    } else {
+        saved_fps_idx
+    };
+    let saved_delay_idx = DELAY_PRESETS
+        .iter()
+        .position(|&d| d == saved.record_delay)
+        .unwrap_or(3);
 
     let state = RecordSessionState {
         rect,
@@ -240,7 +252,7 @@ pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
         fonts,
         bar_bgra,
         phase: RecordPhase::Idle,
-        delay_idx: 3, // 默认 3 秒倒计时（DELAY_PRESETS[3] = 3），给用户准备时间
+        delay_idx: saved_delay_idx,
         format_idx: saved_format_idx,
         fps_idx: saved_fps_idx,
         audio_idx: 1, // 默认采集系统声音
@@ -284,7 +296,7 @@ fn record_rect_center(state: &RecordSessionState) -> PhysicalPoint {
     )
 }
 
-/// 把当前选择的格式与帧率写回配置，下次打开录屏沿用。
+/// 把当前选择的格式、帧率与录制延迟写回配置，下次打开录屏沿用。
 fn save_record_prefs(state: &RecordSessionState) {
     let format = if RecordFormat::ALL[state.format_idx] == RecordFormat::Gif {
         "gif"
@@ -292,10 +304,12 @@ fn save_record_prefs(state: &RecordSessionState) {
         "mp4"
     };
     let fps = FPS_PRESETS[state.fps_idx];
+    let delay = DELAY_PRESETS[state.delay_idx];
     let mut cfg = crate::config::AppConfig::load();
-    if cfg.record_format != format || cfg.record_fps != fps {
+    if cfg.record_format != format || cfg.record_fps != fps || cfg.record_delay != delay {
         cfg.record_format = format.to_string();
         cfg.record_fps = fps;
+        cfg.record_delay = delay;
         let _ = cfg.save();
     }
 }
@@ -329,16 +343,21 @@ fn render_active_popup(state: &RecordSessionState) {
     let (Some(kind), Some(placement)) = (state.active_popup, state.popup_placement.as_ref()) else {
         return;
     };
+    let fmt = RecordFormat::ALL[state.format_idx];
     let selected = match kind {
         RecordPopupKind::Delay => state.delay_idx,
         RecordPopupKind::Format => state.format_idx,
-        RecordPopupKind::Fps => state.fps_idx,
+        RecordPopupKind::Fps => fps_option_indices(fmt)
+            .iter()
+            .position(|&i| i == state.fps_idx)
+            .unwrap_or(0),
         RecordPopupKind::Audio => state.audio_idx,
     };
     render_record_popup(
         state.popup_hwnd,
         kind,
         placement,
+        fmt,
         selected,
         state.popup_hovered,
         &state.fonts,
@@ -354,8 +373,13 @@ fn update_active_popup_placement(state: &mut RecordSessionState) -> bool {
     let scale = state.layout.m.scale;
     let card_w = (kind.card_width_base() * scale).round() as i32;
     let anchor = state.layout.button_rect(kind.trigger_button());
-    state.popup_placement =
-        compute_popover_placement(state.bar_hwnd, anchor, card_w, kind.items().len(), scale);
+    state.popup_placement = compute_popover_placement(
+        state.bar_hwnd,
+        anchor,
+        card_w,
+        kind.items_for(RecordFormat::ALL[state.format_idx]).len(),
+        scale,
+    );
     state.popup_placement.is_some()
 }
 
@@ -480,15 +504,27 @@ unsafe extern "system" fn record_popup_wnd_proc(
                             RecordPopupKind::Delay => state.delay_idx = idx,
                             RecordPopupKind::Format => {
                                 state.format_idx = idx;
-                                if RecordFormat::ALL[idx] == RecordFormat::Gif && state.fps_idx > 1
+                                if RecordFormat::ALL[idx] == RecordFormat::Gif
+                                    && !GIF_FPS_INDICES.contains(&state.fps_idx)
                                 {
-                                    state.fps_idx = 0; // GIF 默认回落至 15FPS 控体积
+                                    state.fps_idx = 0; // GIF 仅支持 15/30FPS，24/60 回落 15
                                 }
                             }
-                            RecordPopupKind::Fps => state.fps_idx = idx,
+                            RecordPopupKind::Fps => {
+                                let fmt = RecordFormat::ALL[state.format_idx];
+                                if let Some(&fps_idx) = fps_option_indices(fmt).get(idx) {
+                                    state.fps_idx = fps_idx;
+                                }
+                            }
                             RecordPopupKind::Audio => state.audio_idx = idx,
                         }
                         set_active_popup(state, None);
+                        if matches!(
+                            kind,
+                            RecordPopupKind::Delay | RecordPopupKind::Format | RecordPopupKind::Fps
+                        ) {
+                            save_record_prefs(state);
+                        }
                     }
                 }
             });

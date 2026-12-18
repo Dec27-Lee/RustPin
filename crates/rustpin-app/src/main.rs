@@ -333,7 +333,7 @@ impl AppController {
     fn remember_selection(&mut self, rect: PhysicalRect) {
         if self.config.last_selection != Some(rect) {
             self.config.last_selection = Some(rect);
-            if let Err(err) = self.config.save() {
+            if let Err(err) = self.config.save_merging_record_prefs() {
                 warn!("failed to persist last selection: {err}");
             }
         }
@@ -532,7 +532,7 @@ impl AppController {
         let (snapshot, outcome, next_prefs) = overlay.take_result();
         if self.config.annotation != next_prefs {
             self.config.annotation = next_prefs;
-            if let Err(err) = self.config.save() {
+            if let Err(err) = self.config.save_merging_record_prefs() {
                 warn!("failed to persist annotation prefs: {err}");
             }
         }
@@ -559,7 +559,7 @@ impl AppController {
             CaptureOutcome::CopyColor(color) => match write_text_to_clipboard(&color) {
                 Ok(()) => {
                     self.config.push_recent_color(&color);
-                    let _ = self.config.save();
+                    let _ = self.config.save_merging_record_prefs();
                     info!(%color, "copied color to clipboard");
                 }
                 Err(err) => error!("failed to copy color: {err}"),
@@ -960,7 +960,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         return LRESULT(0);
                     }
                     c.config.record_update_check(&check, true);
-                    if let Err(err) = c.config.save() {
+                    if let Err(err) = c.config.save_merging_record_prefs() {
                         warn!("failed to persist update check schedule: {err}");
                     }
                     (
@@ -1123,7 +1123,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         let mut c = controller.borrow_mut();
                         c.config.ignored_update_version = info.latest;
                         c.config.skipped_version = c.config.ignored_update_version.clone();
-                        if let Err(err) = c.config.save() {
+                        if let Err(err) = c.config.save_merging_record_prefs() {
                             warn!("failed to persist ignored update version: {err}");
                         }
                         updater::set_cached_available_update(None);
@@ -1139,7 +1139,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     let mut c = controller.borrow_mut();
                     c.config.auto_check_update = false;
                     c.config.update_check_interval = "manual".into();
-                    if let Err(err) = c.config.save() {
+                    if let Err(err) = c.config.save_merging_record_prefs() {
                         warn!("failed to persist auto_check_update=false: {err}");
                     }
                     let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);

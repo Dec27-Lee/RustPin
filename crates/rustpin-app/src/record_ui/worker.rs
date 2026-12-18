@@ -29,8 +29,8 @@ use super::hud_state::InputHudShared;
 
 pub const WM_RECORD_FINISHED: u32 = WM_USER + 206;
 
-/// GIF 没有帧间压缩，采集/编码帧率上限（体积约束）。
-const GIF_MAX_FPS: u32 = 15;
+/// GIF 支持 15/30FPS；帧差编码下仍设上限控制体积。
+const GIF_MAX_FPS: u32 = 30;
 
 /// 录屏落盘完成后的主线程通知载荷（由 `WM_RECORD_FINISHED` 接收并释放）。
 #[derive(Default)]
