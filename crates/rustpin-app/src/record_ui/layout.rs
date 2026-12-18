@@ -23,6 +23,20 @@ pub(super) const DELAY_LABELS: [&str; 6] = ["无延迟", "-1s", "-2s", "-3s", "-
 pub(super) const FORMAT_LABELS: [&str; 2] = ["MP4 (H.264)", "GIF 动图"];
 pub(super) const FPS_PRESETS: [u32; 4] = [15, 24, 30, 60];
 pub(super) const FPS_LABELS: [&str; 4] = ["15FPS", "24FPS", "30FPS", "60FPS"];
+
+/// GIF 可选的帧率（FPS_PRESETS 下标）：15FPS 与 30FPS。
+pub(super) const GIF_FPS_INDICES: [usize; 2] = [0, 2];
+pub(super) const GIF_FPS_LABELS: [&str; 2] = ["15FPS", "30FPS"];
+const MP4_FPS_INDICES: [usize; 4] = [0, 1, 2, 3];
+
+/// 帧率弹层选项对应的 FPS_PRESETS 下标。
+pub(super) const fn fps_option_indices(format: RecordFormat) -> &'static [usize] {
+    match format {
+        RecordFormat::Gif => &GIF_FPS_INDICES,
+        RecordFormat::Mp4 => &MP4_FPS_INDICES,
+    }
+}
+
 pub(super) const AUDIO_LABELS: [&str; 4] = ["不录制声音", "系统声音", "麦克风", "系统 + 麦克风"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +57,14 @@ impl RecordPopupKind {
         }
     }
 
-    pub(super) const fn items(self) -> &'static [&'static str] {
+    pub(super) const fn items_for(self, format: RecordFormat) -> &'static [&'static str] {
         match self {
             Self::Delay => &DELAY_LABELS,
             Self::Format => &FORMAT_LABELS,
-            Self::Fps => &FPS_LABELS,
+            Self::Fps => match format {
+                RecordFormat::Gif => &GIF_FPS_LABELS,
+                RecordFormat::Mp4 => &FPS_LABELS,
+            },
             Self::Audio => &AUDIO_LABELS,
         }
     }
@@ -356,13 +373,7 @@ pub(super) fn render_record_bar(
                         view.phase != RecordPhase::Idle,
                         m,
                     );
-                    let fmt = RecordFormat::ALL[view.format_idx];
-                    // GIF 实际按 15fps 采集，按钮显示真实值，避免和记住的 MP4 帧率混淆。
-                    let fps = if fmt == RecordFormat::Gif {
-                        FPS_PRESETS[view.fps_idx].min(15)
-                    } else {
-                        FPS_PRESETS[view.fps_idx]
-                    };
+                    let fps = FPS_PRESETS[view.fps_idx];
                     let color = if view.phase != RecordPhase::Idle {
                         TEXT_HINT
                     } else if popup_open {
@@ -440,10 +451,12 @@ pub(super) fn render_record_bar(
     blit_surface_with_texts(hdc, w, h, bar_bgra, fonts, &texts);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_record_popup(
     popup_hwnd: HWND,
     kind: RecordPopupKind,
     placement: &PopoverPlacement,
+    format: RecordFormat,
     selected: usize,
     hovered: Option<usize>,
     fonts: &FontSet,
@@ -451,7 +464,7 @@ pub(super) fn render_record_popup(
 ) {
     let spec = PopoverMenuSpec {
         title: kind.title(),
-        items: kind.items(),
+        items: kind.items_for(format),
         selected,
         hovered,
     };

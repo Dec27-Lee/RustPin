@@ -167,6 +167,8 @@ pub struct AppConfig {
     pub record_format: String,
     /// 上次录屏选择的帧率（15 / 24 / 30 / 60）。
     pub record_fps: u32,
+    /// 上次录屏选择的延迟秒数（0 / 1 / 2 / 3 / 5 / 10）。
+    pub record_delay: u32,
 }
 
 impl Default for AppConfig {
@@ -181,6 +183,7 @@ impl Default for AppConfig {
             pin_default_topmost: true,
             record_format: "mp4".into(),
             record_fps: 30,
+            record_delay: 3,
             ocr_engine: "local".into(),
             ocr_fallback_windows: true,
             local_ocr_bridge: String::new(),
@@ -390,6 +393,20 @@ impl AppConfig {
         self.update_retry_at = other.update_retry_at;
         self.update_failures = other.update_failures;
         self.update_etag.clone_from(&other.update_etag);
+    }
+
+    /// 合并磁盘快照中的录屏偏好（录屏浮窗会绕过主程序内存副本直接写盘）。
+    pub(crate) fn merge_record_prefs_from(&mut self, disk: &Self) {
+        self.record_format = disk.record_format.clone();
+        self.record_fps = disk.record_fps;
+        self.record_delay = disk.record_delay;
+    }
+
+    /// 保存配置，但保留磁盘上由录屏浮窗独立写入的最新录屏偏好。
+    /// 主程序持有的是启动时的内存快照，直接整体保存会把录屏选择覆盖回旧值。
+    pub fn save_merging_record_prefs(&mut self) -> std::io::Result<()> {
+        self.merge_record_prefs_from(&Self::load());
+        self.save()
     }
 
     /// 记录最近取色值（去重并置顶，最多保留 10 条）。
@@ -616,6 +633,7 @@ impl AppConfig {
             escape_toml(&self.record_format)
         ));
         out.push_str(&format!("record_fps = {}\n", self.record_fps));
+        out.push_str(&format!("record_delay = {}\n", self.record_delay));
         out.push_str(&format!(
             "hotkey_capture = \"{}\"\n",
             escape_toml(&self.hotkey_capture)
@@ -791,6 +809,13 @@ impl AppConfig {
                     if let Ok(n) = val.parse::<u32>() {
                         if matches!(n, 15 | 24 | 30 | 60) {
                             cfg.record_fps = n;
+                        }
+                    }
+                }
+                "record_delay" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        if matches!(n, 0 | 1 | 2 | 3 | 5 | 10) {
+                            cfg.record_delay = n;
                         }
                     }
                 }
@@ -1518,6 +1543,7 @@ mod tests {
             pin_default_topmost: false,
             record_format: "gif".into(),
             record_fps: 15,
+            record_delay: 5,
             ocr_engine: "ai".into(),
             ocr_fallback_windows: false,
             local_ocr_bridge: r"C:\Tools\ocr_bridge.exe".into(),
@@ -1596,6 +1622,7 @@ mod tests {
         let toml = cfg.to_toml_string();
         let parsed = AppConfig::from_toml_str(&toml);
         assert_eq!(cfg, parsed);
+        assert_eq!(parsed.record_delay, 5);
 
         let defaults = AppConfig::from_toml_str("");
         assert!(defaults.notify_on_startup);
@@ -1675,6 +1702,29 @@ mod tests {
             Rgba::new(0x11, 0x22, 0x33, 0xFF)
         );
     }
+    #[test]
+    fn merge_record_prefs_from_takes_disk_values() {
+        let mut mem = AppConfig {
+            record_format: "mp4".into(),
+            record_fps: 60,
+            record_delay: 0,
+            history_limit: 20,
+            ..Default::default()
+        };
+        let disk = AppConfig {
+            record_format: "gif".into(),
+            record_fps: 30,
+            record_delay: 5,
+            history_limit: 80,
+            ..Default::default()
+        };
+        mem.merge_record_prefs_from(&disk);
+        assert_eq!(mem.record_format, "gif");
+        assert_eq!(mem.record_fps, 30);
+        assert_eq!(mem.record_delay, 5);
+        assert_eq!(mem.history_limit, 20, "非录屏字段不应被磁盘快照覆盖");
+    }
+
     #[test]
     fn push_recent_color_deduplicates_and_caps_at_ten() {
         let mut cfg = AppConfig::default();

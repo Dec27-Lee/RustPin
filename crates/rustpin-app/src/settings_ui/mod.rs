@@ -821,7 +821,7 @@ fn clear_reset_confirm(st: &mut SettingsState) {
 }
 
 fn persist_config(st: &mut SettingsState, notice: &str, sync_autostart: bool) {
-    if let Err(err) = st.config.save() {
+    if let Err(err) = st.config.save_merging_record_prefs() {
         error!("failed to save config: {err}");
         set_notice(
             st,
@@ -1906,7 +1906,7 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
                         UpdateEvent::Checked(check) => {
                             st.config.record_update_check(&check, false);
                             sync_cached_from_check_result(&check.result);
-                            if let Err(error) = st.config.save() {
+                            if let Err(error) = st.config.save_merging_record_prefs() {
                                 error!(%error, "failed to save manual update check");
                             }
                             (st.active_hotkeys, _) = (st.on_saved)(st.config.clone());
