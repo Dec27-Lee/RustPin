@@ -1,11 +1,12 @@
 //! 设置中心各分页内容绘制模块。
 //!
-//! 按侧边栏分页拆分为 8 个独立函数，仅保留必要且具备实际功能的设置项：
+//! 按侧边栏分页拆分为 9 个独立函数，仅保留必要且具备实际功能的设置项：
 //! - 系统（开机自启、历史条数、数据目录预览与切换）；
 //! - 截图与贴图（快捷键提示卡、元素吸附模式、贴图光晕外观/双击行为/默认置顶）；
 //! - 标注（6 格自定义快捷色板、默认线宽/字号/圆角/文字描边、默认平铺水印样式与重置）；
 //! - 保存（自动保存开关、默认保存目录预览/更改/打开、文件命名格式、前缀与示例）；
 //! - 文字识别（引擎切换与就绪状态、本地自动检测、路径预览选择、AI 接口与连接测试）；
+//! - 翻译（翻译方式与目标语言，AI 模型配置按所选方式动态展示）；
 //! - 快捷键（全局热键录制与重置、内置快捷键参考表）；
 //! - 配置迁移（独立菜单，仅提供导出配置与导入配置）；
 //! - 关于（查看软件版本、检测更新源、自动/手动检查更新与导出诊断日志）。
@@ -32,7 +33,8 @@ use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
     AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
-    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
+    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, TRANSLATE_ENGINE_OPTIONS,
+    TRANSLATE_FREE_PRIORITY_OPTIONS, TRANSLATE_LANG_OPTIONS, UPDATE_INTERVAL_OPTIONS,
     UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
@@ -44,6 +46,9 @@ pub(super) struct TabView<'a> {
     pub show_ai_api_key: bool,
     pub ai_testing: bool,
     pub ai_test_status: Option<&'a (bool, String)>,
+    pub show_translate_api_key: bool,
+    pub translate_testing: bool,
+    pub translate_test_status: Option<&'a (bool, String)>,
     pub update_checking: bool,
     pub update_installing: bool,
     pub update_available: Option<&'a str>,
@@ -64,6 +69,7 @@ pub(super) fn render_active_tab(
         SettingsTab::Annotation => render_annotation_tab(ctx, view, start_y),
         SettingsTab::Save => render_save_tab(ctx, view, start_y),
         SettingsTab::Ocr => render_ocr_tab(ctx, view, start_y),
+        SettingsTab::Translate => render_translate_tab(ctx, view, start_y),
         SettingsTab::Shortcuts => render_shortcuts_tab(ctx, view, start_y),
         SettingsTab::ConfigMigration => render_config_migration_tab(ctx, start_y),
         SettingsTab::About => render_about_tab(ctx, view, start_y),
@@ -574,6 +580,224 @@ fn ocr_path_actions(field: PathField, is_folder: bool, has_value: bool) -> Vec<P
     actions
 }
 
+/// 「翻译」分页：翻译方式与目标语言，AI 配置仅在需要时展示。
+fn render_translate_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
+    let pt = ctx.pt;
+    let s = ctx.scale();
+    let cfg = view.config;
+
+    // 卡片 1：翻译方式、目标语言与免 Key 渠道优先级
+    let show_priority = cfg.translate_engine != "ai";
+    let card1_rows = if show_priority { 3 } else { 2 };
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * card1_rows;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
+        pt,
+    );
+    let mut ry = cy + pt.card_pad_y;
+
+    let engine_label = TRANSLATE_ENGINE_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == cfg.translate_engine)
+        .map(|(_, l)| *l)
+        .unwrap_or("自动（AI 已配置时优先）");
+    ctx.dropdown_row(
+        ry,
+        "翻译方式",
+        engine_label,
+        DropdownId::TranslateEngine,
+        true,
+    );
+    ry += pt.row_h;
+
+    let lang_label = TRANSLATE_LANG_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == cfg.translate_target_lang)
+        .map(|(_, l)| *l)
+        .unwrap_or("自动判断（中文 ↔ 英文）");
+    ctx.dropdown_row(
+        ry,
+        "目标语言",
+        lang_label,
+        DropdownId::TranslateLang,
+        show_priority,
+    );
+    ry += pt.row_h;
+
+    if show_priority {
+        let priority_label = TRANSLATE_FREE_PRIORITY_OPTIONS
+            .iter()
+            .find(|(k, _)| *k == cfg.translate_free_priority)
+            .map(|(_, l)| *l)
+            .unwrap_or("Bing（推荐）");
+        ctx.dropdown_row(
+            ry,
+            "免 Key 渠道优先级",
+            priority_label,
+            DropdownId::TranslateFreePriority,
+            false,
+        );
+    }
+    cy += card1_h;
+
+    if cfg.translate_engine == "free" {
+        return cy;
+    }
+
+    // 卡片 2：AI 模型配置（自动模式下为可选，AI 模式下为必填）
+    cy += (22.0 * s).round() as i32;
+    let ai_required = cfg.translate_engine == "ai";
+    ctx.draw_section_title(
+        cy,
+        if ai_required {
+            "AI 模型配置（必填）"
+        } else {
+            "AI 模型配置（可选）"
+        },
+    );
+    cy += (40.0 * s).round() as i32;
+
+    let ai_card_h = pt.card_pad_y * 2 + pt.row_h * 5;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, ai_card_h as u32),
+        pt,
+    );
+    let mut ty = cy + pt.card_pad_y;
+    let ix = ctx.inner_x();
+
+    let proto_label = AI_PROTOCOL_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == cfg.translate_protocol)
+        .map(|(_, l)| *l)
+        .unwrap_or("OpenAI 兼容协议（/chat/completions）");
+    ctx.dropdown_row(
+        ty,
+        "AI 接口协议",
+        proto_label,
+        DropdownId::TranslateProtocol,
+        true,
+    );
+    ty += pt.row_h;
+
+    ctx.input_row(
+        ty,
+        "AI Endpoint",
+        &cfg.translate_endpoint,
+        "",
+        false,
+        InputId::TranslateEndpoint,
+        InputAccessory::None,
+        true,
+    );
+    ty += pt.row_h;
+    ctx.input_row(
+        ty,
+        "AI 模型名称",
+        &cfg.translate_model,
+        "",
+        false,
+        InputId::TranslateModel,
+        InputAccessory::None,
+        true,
+    );
+    ty += pt.row_h;
+    ctx.input_row(
+        ty,
+        "AI API Key",
+        &cfg.translate_api_key,
+        "",
+        !view.show_translate_api_key,
+        InputId::TranslateApiKey,
+        InputAccessory::EyeToggle {
+            visible: view.show_translate_api_key,
+            id: ControlId::ToggleTranslateKeyVisibility,
+        },
+        true,
+    );
+    ty += pt.row_h;
+
+    let trans_ai_cfg = rustpin_ocr::AiVisionOcrConfig {
+        protocol: rustpin_ocr::AiApiProtocol::from_key(&cfg.translate_protocol),
+        endpoint: cfg.translate_endpoint.trim().to_string(),
+        api_key: cfg.translate_api_key.trim().to_string(),
+        model: cfg.translate_model.trim().to_string(),
+        ..rustpin_ocr::AiVisionOcrConfig::default()
+    };
+    let trans_ai_ready =
+        rustpin_ocr::OcrEngine::is_available(&rustpin_ocr::AiVisionOcrEngine::new(trans_ai_cfg));
+    let test_w = (132.0 * s).round() as i32;
+    let test_rc = PhysicalRect::new(
+        ctx.content_x + ctx.content_w - pt.card_pad_x - test_w,
+        ty + (pt.row_h - pt.btn_h) / 2,
+        test_w as u32,
+        pt.btn_h as u32,
+    );
+    let test_disabled = view.translate_testing || !trans_ai_ready;
+    let test_label = if view.translate_testing {
+        "正在测试..."
+    } else {
+        "测试翻译连接"
+    };
+    let lbl_w = (88.0 * s).round() as i32;
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: ty,
+        width: lbl_w,
+        height: pt.row_h,
+        text: "连接测试".into(),
+        style: TextStyle::UiBody,
+        align: TextAlign::Left,
+        color: TOOLBAR_ICON,
+    });
+    if view.translate_testing {
+        let status_x = ix + lbl_w + (8.0 * s).round() as i32;
+        ctx.texts.push(TextRun {
+            x: status_x,
+            y: ty,
+            width: (test_rc.x - status_x - (12.0 * s).round() as i32).max(60),
+            height: pt.row_h,
+            text: "正在发送握手测试...".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::LeftEllipsis,
+            color: TEXT_HINT,
+        });
+    } else if let Some((ok, msg)) = view.translate_test_status {
+        let status_x = ix + lbl_w + (8.0 * s).round() as i32;
+        ctx.texts.push(TextRun {
+            x: status_x,
+            y: ty,
+            width: (test_rc.x - status_x - (12.0 * s).round() as i32).max(60),
+            height: pt.row_h,
+            text: msg.clone(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::LeftEllipsis,
+            color: if *ok { SUCCESS_TEXT } else { DANGER },
+        });
+    }
+    draw_modern_button(
+        ctx.surface,
+        test_rc,
+        test_label,
+        ButtonStyle {
+            variant: ButtonVariant::Primary,
+            hovered: ctx.hovered == Some(ControlId::TestTranslate),
+            disabled: test_disabled,
+        },
+        pt,
+        ctx.texts,
+    );
+    if !test_disabled {
+        ctx.hits.push(HitItem {
+            id: ControlId::TestTranslate,
+            rect: test_rc,
+        });
+    }
+
+    cy + ai_card_h
+}
+
 fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
     let pt = ctx.pt;
     let s = ctx.scale();
@@ -1038,6 +1262,24 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         action_id: ControlId::ResetHotkey(HotkeyTarget::DelayedCapture),
         action_label: "清除",
         action_enabled: !cfg.hotkey_delayed_capture.is_empty(),
+    });
+    hk_rows.push(ShortcutRowKind::Hotkey {
+        target: HotkeyTarget::Translate,
+        label: "翻译截图（选区后直接翻译）".into(),
+        display: if cfg.hotkey_translate.is_empty() {
+            format!(
+                "默认 ({})",
+                view.active_hotkeys.translate.as_deref().unwrap_or("未绑定")
+            )
+        } else {
+            view.active_hotkeys
+                .translate
+                .clone()
+                .unwrap_or_else(|| cfg.hotkey_translate.clone())
+        },
+        action_id: ControlId::ResetHotkey(HotkeyTarget::Translate),
+        action_label: "默认",
+        action_enabled: !cfg.hotkey_translate.is_empty(),
     });
     hk_rows.push(ShortcutRowKind::Hotkey {
         target: HotkeyTarget::Pin,

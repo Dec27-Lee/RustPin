@@ -3,11 +3,12 @@ use std::sync::Once;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{
-    auto_target_lang, AiTranslator, AiTranslatorConfig, FreeWebTranslator, OcrConfig, OcrLine,
-    OcrManager, OcrProviderKind, OcrResult, TranslateRequest, Translator,
+    auto_target_lang, group_paragraphs, AiTranslator, FreeWebTranslator, OcrConfig, OcrLine,
+    OcrManager, OcrParagraph, OcrResult, TranslateConfig, TranslateEngineKind, TranslateRequest,
+    Translator,
 };
-use rustpin_platform::{write_text_to_clipboard, PlatformError};
-use windows::core::{w, HSTRING};
+use rustpin_platform::{write_image_to_clipboard, write_text_to_clipboard, PlatformError};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
@@ -40,6 +41,7 @@ use crate::theme::{
     PanelTheme, ACCENT, DANGER, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
     TOOLBAR_BORDER, TOOLBAR_ICON, WHITE,
 };
+use crate::translate_layout::{compose_translated_frame, InplaceParagraph};
 
 const WM_OCR_DONE: u32 = WM_USER + 41;
 const WM_TRANS_READY: u32 = WM_USER + 42;
@@ -81,10 +83,24 @@ struct OcrPayload {
 
 struct TransPayload {
     full_translated: String,
-    line_translations: Vec<String>,
+    /// 与 OCR 段落一一对应的译文，用于原位覆盖渲染。
+    paragraph_translations: Vec<String>,
+    /// 已把译文按段落合成回原图的成品帧。
+    translated_frame: Option<CapturedFrame>,
+    /// 翻译失败原因（保留空译文并允许重试）。
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslateWindowMode {
+    /// 截图「翻译」入口：OCR 完成后自动翻译并原位覆盖译文。
+    Translate,
+    /// 截图「文字提取」入口：默认只展示识别原文，按需手动触发翻译。
+    TextExtract,
 }
 
 struct TranslateWinState {
+    mode: TranslateWindowMode,
     scale: f32,
     width: i32,
     height: i32,
@@ -94,7 +110,7 @@ struct TranslateWinState {
     trans_edit: HWND,
     bgra: Vec<u8>,
     frame: CapturedFrame,
-    ocr_config: OcrConfig,
+    translate_config: TranslateConfig,
     img_rect: PhysicalRect,
     provider: String,
     ocr_loading: bool,
@@ -112,8 +128,11 @@ struct TranslateWinState {
     show_translation_pane: bool,
     show_translation_overlay: bool,
     source_full_text: String,
+    paragraphs: Vec<OcrParagraph>,
     full_translated: String,
-    line_translations: Vec<String>,
+    paragraph_translations: Vec<String>,
+    translated_frame: Option<CapturedFrame>,
+    translation_error: Option<String>,
     toast: Option<&'static str>,
     btns: Vec<BtnHit>,
 }
@@ -285,6 +304,8 @@ impl TranslateWinState {
 pub fn spawn_translate_window(
     frame: CapturedFrame,
     ocr_config: OcrConfig,
+    translate_config: TranslateConfig,
+    mode: TranslateWindowMode,
 ) -> Result<(), PlatformError> {
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("RustPin.TranslateWindow");
@@ -316,11 +337,15 @@ pub fn spawn_translate_window(
     let x = ((sx - want_w) / 2).max(16);
     let y = ((sy - want_h) / 2).max(16);
 
+    let window_title: HSTRING = match mode {
+        TranslateWindowMode::Translate => "RustPin 文字翻译 · OCR 识别中...".into(),
+        TranslateWindowMode::TextExtract => "RustPin 文字提取 · OCR 识别中...".into(),
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST,
             class_name,
-            w!("RustPin 文字识别与翻译 · 识别中..."),
+            PCWSTR(window_title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
             x,
             y,
@@ -403,7 +428,13 @@ pub fn spawn_translate_window(
 
     let frame_for_ocr = frame.clone();
     let ocr_config_for_thread = ocr_config.clone();
+    // 「翻译」入口默认展开译文对照并原位覆盖；「文字提取」入口只展示识别原文。
+    let (show_translation_pane, show_translation_overlay) = match mode {
+        TranslateWindowMode::Translate => (true, true),
+        TranslateWindowMode::TextExtract => (false, false),
+    };
     let state = Box::new(TranslateWinState {
+        mode,
         scale,
         width: cw,
         height: ch,
@@ -413,7 +444,7 @@ pub fn spawn_translate_window(
         trans_edit,
         bgra: vec![0u8; (cw as usize) * (ch as usize) * 4],
         frame,
-        ocr_config,
+        translate_config,
         img_rect: PhysicalRect::default(),
         provider: String::new(),
         ocr_loading: true,
@@ -428,11 +459,14 @@ pub fn spawn_translate_window(
         hovered_btn: None,
         tracking: false,
         show_compare_pane: true,
-        show_translation_pane: false,
-        show_translation_overlay: false,
+        show_translation_pane,
+        show_translation_overlay,
         source_full_text: String::new(),
+        paragraphs: Vec::new(),
         full_translated: String::new(),
-        line_translations: Vec::new(),
+        paragraph_translations: Vec::new(),
+        translated_frame: None,
+        translation_error: None,
         toast: None,
         btns: Vec::with_capacity(8),
     });
@@ -486,56 +520,87 @@ pub fn spawn_translate_window(
 
 /// 按需启动后台翻译（仅当用户主动点击「显示译文」或「译文覆盖」时触发）。
 fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState) {
-    if st.trans_loading || !st.full_translated.is_empty() || st.source_full_text.trim().is_empty() {
+    if st.trans_loading || st.source_full_text.trim().is_empty() {
         return;
     }
+    // 成功翻译后不再重复请求；失败时允许重试。
+    let finished = st.translation_error.is_none() && !st.full_translated.is_empty();
+    if finished {
+        return;
+    }
+
     st.trans_loading = true;
+    st.translation_error = None;
+    st.full_translated.clear();
+    st.paragraph_translations.clear();
+    st.translated_frame = None;
     unsafe {
         let _ = SetWindowTextW(st.trans_edit, w!("正在翻译..."));
     }
 
     let hwnd_raw = hwnd.0 as isize;
-    let ocr_config = st.ocr_config.clone();
+    let translate_config = st.translate_config.clone();
+    let frame = st.frame.clone();
     let full_text = st.source_full_text.clone();
     let line_texts: Vec<String> = st.lines.iter().map(|l| l.text.clone()).collect();
+    let paragraph_texts: Vec<String> = st.paragraphs.iter().map(|p| p.text.clone()).collect();
+    let paragraph_layout: Vec<(PhysicalRect, u32, bool)> = st
+        .paragraphs
+        .iter()
+        .map(|p| (p.bounds, p.line_height, p.centered))
+        .collect();
+    let paragraph_line_indices: Vec<Vec<usize>> = st
+        .paragraphs
+        .iter()
+        .map(|p| p.line_indices.clone())
+        .collect();
 
     std::thread::spawn(move || {
-        let prefer_ai_trans = ocr_config.provider == OcrProviderKind::AiVision;
-        let ai_translator = AiTranslator::new(AiTranslatorConfig {
-            protocol: ocr_config.ai_vision.protocol,
-            endpoint: ocr_config.ai_vision.endpoint.clone(),
-            api_key: ocr_config.ai_vision.api_key.clone(),
-            model: ocr_config.ai_vision.model.clone(),
-        });
-        let target = auto_target_lang(&full_text);
+        let ai_translator = AiTranslator::new(translate_config.ai.clone());
+        let target =
+            if translate_config.target_lang.is_empty() || translate_config.target_lang == "auto" {
+                auto_target_lang(&full_text).to_string()
+            } else {
+                translate_config.target_lang.clone()
+            };
         let req = TranslateRequest {
             text: full_text,
             source_lang: "auto".into(),
-            target_lang: target.into(),
+            target_lang: target.clone(),
         };
-        let web_translator = FreeWebTranslator;
-        let used_ai = prefer_ai_trans && ai_translator.is_available();
-        let full_translated = if used_ai {
-            ai_translator
+        let web_translator = FreeWebTranslator::new(translate_config.free_priority);
+        let mut engine_is_ai = false;
+        let translated = match translate_config.engine {
+            TranslateEngineKind::Ai => ai_translator
                 .translate(&req)
-                .or_else(|_| web_translator.translate(&req))
-                .unwrap_or_else(|e| format!("翻译失败：{e}"))
-        } else {
-            web_translator
-                .translate(&req)
-                .or_else(|e| {
-                    if ai_translator.is_available() {
-                        ai_translator.translate(&req)
-                    } else {
-                        Err(e)
+                .inspect(|_| engine_is_ai = true),
+            TranslateEngineKind::Free => web_translator.translate(&req),
+            TranslateEngineKind::Auto => {
+                if ai_translator.is_available() {
+                    match ai_translator.translate(&req) {
+                        Ok(text) => {
+                            engine_is_ai = true;
+                            Ok(text)
+                        }
+                        Err(_) => web_translator.translate(&req),
                     }
-                })
-                .unwrap_or_else(|e| format!("翻译失败：{e}"))
+                } else {
+                    web_translator.translate(&req)
+                }
+            }
+        };
+        let (full_translated, error) = match translated {
+            Ok(text) => (text, None),
+            Err(e) => (String::new(), Some(e.to_string())),
         };
 
         let mut line_translations: Vec<String> =
             full_translated.lines().map(ToOwned::to_owned).collect();
-        if !used_ai && line_translations.len() != line_texts.len() && line_texts.len() <= 16 {
+        if error.is_none()
+            && !engine_is_ai
+            && line_translations.len() != line_texts.len()
+            && line_texts.len() <= 16
+        {
             line_translations = line_texts
                 .iter()
                 .map(|lt| {
@@ -543,26 +608,151 @@ fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState) {
                         .translate(&TranslateRequest {
                             text: lt.clone(),
                             source_lang: "auto".into(),
-                            target_lang: target.into(),
+                            target_lang: target.clone(),
                         })
                         .unwrap_or_else(|_| lt.clone())
                 })
                 .collect();
         }
 
+        let mut paragraph_translations = if error.is_none() {
+            translate_paragraphs_for_overlay(
+                &ai_translator,
+                &web_translator,
+                &paragraph_texts,
+                &target,
+                engine_is_ai,
+            )
+        } else {
+            Vec::new()
+        };
+        // 兜底：全文译文保持逐行对应时，按段落包含的行拼出段落译文。
+        if paragraph_translations.len() != paragraph_texts.len() {
+            paragraph_translations = paragraphs_from_lines(
+                &paragraph_line_indices,
+                &line_translations,
+                line_texts.len(),
+            );
+        }
+
+        let translated_frame = if paragraph_translations.len() == paragraph_layout.len()
+            && paragraph_translations.iter().any(|t| !t.trim().is_empty())
+        {
+            let paras: Vec<InplaceParagraph<'_>> = paragraph_layout
+                .iter()
+                .zip(&paragraph_translations)
+                .map(
+                    |((bounds, line_height, centered), translation)| InplaceParagraph {
+                        bounds: *bounds,
+                        line_height: *line_height,
+                        centered: *centered,
+                        translation: translation.as_str(),
+                    },
+                )
+                .collect();
+            Some(compose_translated_frame(&frame, &paras))
+        } else {
+            None
+        };
+
         let tp = Box::into_raw(Box::new(TransPayload {
             full_translated,
-            line_translations,
+            paragraph_translations,
+            translated_frame,
+            error,
         }));
-        unsafe {
-            let _ = PostMessageW(
+        let posted = unsafe {
+            PostMessageW(
                 HWND(hwnd_raw as *mut _),
                 WM_TRANS_READY,
                 WPARAM(0),
                 LPARAM(tp as isize),
-            );
+            )
+        };
+        if posted.is_err() {
+            // 窗口已销毁时回收尚未投递的载荷，避免跨线程内存泄漏。
+            unsafe {
+                drop(Box::from_raw(tp));
+            }
         }
     });
+}
+
+/// 为原位覆盖获取逐段译文：AI 优先合并请求，免 Key 引擎逐段翻译。
+fn translate_paragraphs_for_overlay(
+    ai: &AiTranslator,
+    web: &FreeWebTranslator,
+    texts: &[String],
+    target: &str,
+    engine_is_ai: bool,
+) -> Vec<String> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    if engine_is_ai && ai.is_available() {
+        if let Ok(parts) = ai.translate_paragraphs(texts, "auto", target) {
+            if parts.len() == texts.len() {
+                return parts;
+            }
+        }
+        // AI 全文翻译成功后段落合并仍失败时，直接交由逐行译文兜底，
+        // 避免继续逐段发起网络请求拖慢窗口。
+        return Vec::new();
+    }
+
+    // 免 Key 引擎没有段落语义，逐段翻译以保证段落对应；限制请求数避免长文本拖慢。
+    let limit = texts.len().min(12);
+    let mut out: Vec<String> = texts
+        .iter()
+        .take(limit)
+        .map(|text| {
+            web.translate(&TranslateRequest {
+                text: text.clone(),
+                source_lang: "auto".into(),
+                target_lang: target.into(),
+            })
+            .unwrap_or_else(|_| text.clone())
+        })
+        .collect();
+    out.extend(texts.iter().skip(limit).cloned());
+    out
+}
+
+/// 用逐行译文为每个段落拼出译文，作为段落翻译失败时的兜底。
+fn paragraphs_from_lines(
+    paragraph_line_indices: &[Vec<usize>],
+    line_translations: &[String],
+    line_count: usize,
+) -> Vec<String> {
+    if line_translations.len() != line_count {
+        return Vec::new();
+    }
+    paragraph_line_indices
+        .iter()
+        .map(|indices| {
+            let mut out = String::new();
+            for &idx in indices {
+                if let Some(text) = line_translations.get(idx) {
+                    append_translated_line(&mut out, text.trim());
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn append_translated_line(out: &mut String, next: &str) {
+    if next.is_empty() {
+        return;
+    }
+    let prev_last = out.chars().last();
+    let next_first = next.chars().next();
+    if prev_last.is_some_and(|c| c.is_ascii_alphanumeric())
+        && next_first.is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        out.push(' ');
+    }
+    out.push_str(next);
 }
 
 fn blit_scaled_frame(
@@ -635,13 +825,27 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
     st.btns.clear();
     let mut texts = Vec::with_capacity(40);
 
-    // 1. 铺底画布与左侧原图
+    // 1. 铺底画布与左侧原图（译文覆盖开启时直接显示已合成的成品图）
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
         surface.fill_rect(0, 0, w, h, PANEL_CANVAS_BG);
         surface.draw_soft_shadow(st.img_rect, 6.0 * s, (3.0 * s).round() as i32);
     }
-    blit_scaled_frame(&mut st.bgra, w as usize, h as usize, &st.frame, st.img_rect);
+    if st.show_translation_overlay {
+        if let Some(translated) = &st.translated_frame {
+            blit_scaled_frame(
+                &mut st.bgra,
+                w as usize,
+                h as usize,
+                translated,
+                st.img_rect,
+            );
+        } else {
+            blit_scaled_frame(&mut st.bgra, w as usize, h as usize, &st.frame, st.img_rect);
+        }
+    } else {
+        blit_scaled_frame(&mut st.bgra, w as usize, h as usize, &st.frame, st.img_rect);
+    }
 
     // 2. 叠加原图文字选中高亮 / 右侧对照栏卡片 / 底部现代操作栏
     let img_rect = st.img_rect;
@@ -652,35 +856,9 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
         surface.stroke_rounded_rect(img_rect, 2.0, 1.0, TOOLBAR_BORDER);
 
-        if st.show_translation_overlay && !st.full_translated.is_empty() {
-            let has_line_boxes = st
-                .lines
-                .iter()
-                .any(|l| l.bounds.width > 0 && l.bounds.height > 0);
-            if has_line_boxes && st.line_translations.len() == st.lines.len() {
-                for (line, trans) in st.lines.iter().zip(&st.line_translations) {
-                    let cr = map_img_to_client(img_rect, frame_w, frame_h, line.bounds);
-                    let box_rc = PhysicalRect::new(
-                        cr.x - 3,
-                        cr.y - 2,
-                        (cr.width + 6).max(40),
-                        (cr.height + 4).max((22.0 * s).round() as u32),
-                    );
-                    surface.fill_rounded_rect(box_rc, 4.0 * s, Rgba::new(0xFF, 0xFF, 0xFF, 0xEE));
-                    surface.stroke_rounded_rect(box_rc, 4.0 * s, 1.0, TOOLBAR_BORDER);
-                    texts.push(TextRun {
-                        x: box_rc.x + 4,
-                        y: box_rc.y,
-                        width: (box_rc.width as i32 - 8).max(20),
-                        height: box_rc.height as i32,
-                        text: trans.clone(),
-                        style: TextStyle::UiSemibold,
-                        align: TextAlign::LeftEllipsis,
-                        color: TOOLBAR_ICON,
-                    });
-                }
-            }
-        } else {
+        // 译文覆盖开启且成品图已生成时，左图即译文成品图，不再叠加选字高亮。
+        let overlay_ready = st.show_translation_overlay && st.translated_frame.is_some();
+        if !overlay_ready {
             for (i, w_item) in st.words.iter().enumerate() {
                 let cr = map_img_to_client(img_rect, frame_w, frame_h, w_item.img_bounds);
                 let is_sel = st.selected_words.get(i).copied().unwrap_or(false);
@@ -816,7 +994,10 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             pt.btn_h as u32,
         );
 
-        let copy_label = if has_sel {
+        let overlay_ready = st.show_translation_overlay && st.translated_frame.is_some();
+        let copy_label = if overlay_ready {
+            "复制译文图"
+        } else if has_sel {
             "复制选中"
         } else {
             "复制全文"
@@ -926,6 +1107,28 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                 (format!("识别失败：{err}"), DANGER)
             } else if st.lines.is_empty() {
                 ("未在截图中识别到文字".to_string(), TEXT_HINT)
+            } else if overlay_ready {
+                let covered = st
+                    .paragraph_translations
+                    .iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .count();
+                (
+                    format!("译文已原位覆盖 {covered} 段 · 可复制译文图"),
+                    TEXT_HINT,
+                )
+            } else if st.show_translation_overlay && st.trans_loading {
+                ("正在翻译并排版译文...".to_string(), TEXT_HINT)
+            } else if st.show_translation_overlay && st.translation_error.is_some() {
+                ("翻译失败，请检查翻译引擎配置".to_string(), DANGER)
+            } else if st.show_translation_overlay
+                && st.translated_frame.is_none()
+                && !st.full_translated.trim().is_empty()
+            {
+                (
+                    "译文已完成，但未能按段落排版，请查看右侧译文".to_string(),
+                    DANGER,
+                )
             } else {
                 (
                     format!(
@@ -998,8 +1201,15 @@ unsafe extern "system" fn translate_wnd_proc(
                     let st = &mut *ptr;
                     st.ocr_loading = false;
                     st.provider = payload.provider;
-                    let title = HSTRING::from(format!("RustPin 文字识别与翻译 · {}", st.provider));
-                    let _ = SetWindowTextW(hwnd, &title);
+                    let window_title = match st.mode {
+                        TranslateWindowMode::Translate => {
+                            format!("RustPin 文字翻译 · {}", st.provider)
+                        }
+                        TranslateWindowMode::TextExtract => {
+                            format!("RustPin 文字提取 · {}", st.provider)
+                        }
+                    };
+                    let _ = SetWindowTextW(hwnd, &HSTRING::from(window_title));
                     match payload.result {
                         Ok(res) => {
                             st.words.clear();
@@ -1021,6 +1231,7 @@ unsafe extern "system" fn translate_wnd_proc(
                                 }
                             }
                             st.selected_words = vec![false; st.words.len()];
+                            st.paragraphs = group_paragraphs(&res.lines);
                             st.source_full_text = res.full_text();
                             st.lines = res.lines;
                             st.ocr_error = None;
@@ -1035,6 +1246,13 @@ unsafe extern "system" fn translate_wnd_proc(
                                     st.trans_edit,
                                     w!("请尝试放大选区或选择更清晰的文字区域。"),
                                 );
+                            } else if st.mode == TranslateWindowMode::Translate {
+                                // 「翻译」入口直接进入译文对照与原位覆盖，无需再点一次翻译。
+                                st.show_compare_pane = true;
+                                st.show_translation_pane = true;
+                                st.show_translation_overlay = true;
+                                st.sync_compare_edits();
+                                trigger_translation_if_needed(hwnd, st);
                             }
                         }
                         Err(e) => {
@@ -1058,9 +1276,22 @@ unsafe extern "system" fn translate_wnd_proc(
                     let st = &mut *ptr;
                     st.trans_loading = false;
                     st.full_translated = tp.full_translated;
-                    st.line_translations = tp.line_translations;
-                    let _ =
-                        SetWindowTextW(st.trans_edit, &HSTRING::from(to_crlf(&st.full_translated)));
+                    st.paragraph_translations = tp.paragraph_translations;
+                    st.translated_frame = tp.translated_frame;
+                    st.translation_error = tp.error;
+                    let display = if let Some(err) = &st.translation_error {
+                        format!(
+                            "翻译失败：{err}\r\n\r\n排查建议：\r\n\
+                             1. 在线免 Key 翻译（Google）在部分网络会被限流，建议优先配置 AI 翻译\r\n\
+                             2. 「设置中心 → 翻译」分页可独立配置 AI 翻译（无需与 OCR 共用接口），未配置时会使用免 Key 在线翻译\r\n\
+                             3. 检查网络代理，或更换可用的 AI 翻译服务"
+                        )
+                    } else if st.full_translated.trim().is_empty() {
+                        "翻译结果为空。".to_string()
+                    } else {
+                        to_crlf(&st.full_translated)
+                    };
+                    let _ = SetWindowTextW(st.trans_edit, &HSTRING::from(display));
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1183,13 +1414,24 @@ unsafe extern "system" fn translate_wnd_proc(
                 if let Some(btn) = st.btns.iter().find(|b| b.rect.contains(pt)).map(|b| b.id) {
                     match btn {
                         BtnId::CopySelection => {
-                            let text = st.selected_text();
-                            if !text.trim().is_empty() && write_text_to_clipboard(&text).is_ok() {
-                                st.toast = Some(if st.has_selection() {
-                                    "已复制选中文字"
-                                } else {
-                                    "已复制全部原文"
-                                });
+                            if st.show_translation_overlay && st.translated_frame.is_some() {
+                                let copied = st
+                                    .translated_frame
+                                    .as_ref()
+                                    .is_some_and(|frame| write_image_to_clipboard(frame).is_ok());
+                                if copied {
+                                    st.toast = Some("已复制译文图");
+                                }
+                            } else {
+                                let text = st.selected_text();
+                                if !text.trim().is_empty() && write_text_to_clipboard(&text).is_ok()
+                                {
+                                    st.toast = Some(if st.has_selection() {
+                                        "已复制选中文字"
+                                    } else {
+                                        "已复制全部原文"
+                                    });
+                                }
                             }
                         }
                         BtnId::CardCopySource => {

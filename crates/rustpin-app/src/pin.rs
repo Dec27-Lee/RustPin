@@ -793,8 +793,15 @@ unsafe fn append_image_processing_menu(parent: HMENU, opacity: u8) {
 }
 
 fn ocr_pin(state: &PinState) {
-    let ocr_cfg = crate::config::AppConfig::load().to_ocr_config();
-    match crate::translate_ui::spawn_translate_window(state.frame.clone(), ocr_cfg) {
+    let cfg = crate::config::AppConfig::load();
+    let ocr_cfg = cfg.to_ocr_config();
+    let translate_cfg = cfg.to_translate_config();
+    match crate::translate_ui::spawn_translate_window(
+        state.frame.clone(),
+        ocr_cfg,
+        translate_cfg,
+        crate::translate_ui::TranslateWindowMode::TextExtract,
+    ) {
         Ok(()) => info!("opened OCR window from pinned image"),
         Err(err) => error!("failed to open OCR window for pin: {err}"),
     }

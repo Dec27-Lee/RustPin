@@ -186,6 +186,7 @@ struct DwriteEngine {
     mask_params: Option<IDWriteRenderingParams>,
     measure_formats: HashMap<(TextStyle, u16), IDWriteTextFormat>,
     width_cache: HashMap<(TextStyle, u16, String), f32>,
+    px_width_cache: HashMap<(i32, bool, String), f32>,
     caret_offset_cache: HashMap<(i32, bool, bool), (i32, i32)>,
 }
 
@@ -294,6 +295,7 @@ impl DwriteEngine {
                 mask_params,
                 measure_formats: HashMap::with_capacity(24),
                 width_cache: HashMap::with_capacity(256),
+                px_width_cache: HashMap::with_capacity(256),
                 caret_offset_cache: HashMap::with_capacity(16),
             };
             eng.apply_ui_text_mode();
@@ -428,6 +430,52 @@ impl DwriteEngine {
         self.width_cache.insert(cache_key, width);
         width
     }
+
+    /// 按任意物理字号测量单行文本宽度（原位译文排版使用，带线程级缓存）。
+    fn measure_width_px(&mut self, text: &str, font_px: i32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let px = font_px.clamp(8, 96);
+        let cache_key = (px, bold, text.to_string());
+        if let Some(&w) = self.px_width_cache.get(&cache_key) {
+            return w;
+        }
+
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let width = self
+            .create_format(
+                FONT_UI_FAMILY,
+                px as f32,
+                weight,
+                false,
+                TextAlign::Left,
+                false,
+            )
+            .and_then(|fmt| {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                unsafe {
+                    let layout = self
+                        .dwrite
+                        .CreateTextLayout(&wide, &fmt, 100_000.0, 1000.0)
+                        .ok()?;
+                    let mut metrics = Default::default();
+                    layout.GetMetrics(&mut metrics).ok()?;
+                    Some(metrics.widthIncludingTrailingWhitespace.max(metrics.width))
+                }
+            })
+            .unwrap_or_else(|| fallback_estimate_width_px(text, px));
+
+        if self.px_width_cache.len() >= 1024 {
+            self.px_width_cache.clear();
+        }
+        self.px_width_cache.insert(cache_key, width);
+        width
+    }
 }
 
 thread_local! {
@@ -545,10 +593,31 @@ fn fallback_estimate_width(text: &str, scale: f32) -> f32 {
     base * scale.clamp(1.0, 3.0)
 }
 
+fn fallback_estimate_width_px(text: &str, font_px: i32) -> f32 {
+    let px = font_px.max(8) as f32;
+    text.chars()
+        .map(|ch| {
+            if ch == ' ' {
+                px * 0.32
+            } else if ch.is_ascii() {
+                px * 0.56
+            } else {
+                px
+            }
+        })
+        .sum()
+}
+
 /// 使用 DirectWrite 精确测量单行 UI 文本的物理像素宽度（含线程级缓存，热路径零开销）。
 pub fn measure_text_width(text: &str, style: TextStyle, scale: f32) -> f32 {
     with_dwrite(|eng| eng.measure_width(text, style, scale))
         .unwrap_or_else(|| fallback_estimate_width(text, scale))
+}
+
+/// 按任意物理字号测量单行文本宽度，供译文原位排版做折行与字号适配。
+pub fn measure_text_width_px(text: &str, font_px: i32, bold: bool) -> f32 {
+    with_dwrite(|eng| eng.measure_width_px(text, font_px, bold))
+        .unwrap_or_else(|| fallback_estimate_width_px(text, font_px))
 }
 
 /// 借助 DirectWrite 离屏灰度抗锯齿渲染中文/英文/序号遮罩，彻底避免 ClearType 子像素彩边膨胀发胖。
@@ -684,6 +753,52 @@ pub fn rasterize_text_mask(
         result
     })
     .flatten()
+}
+
+/// 将单行文本以灰度抗锯齿方式合成到 BGRA 缓冲，供译文原位覆盖直接写入截图。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_line_bgra(
+    text: &str,
+    font_px: i32,
+    x: i32,
+    y: i32,
+    color: Rgba,
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    let Some((mask, mw, _)) = rasterize_text_mask(text, font_px, false, false, false) else {
+        return;
+    };
+    let color_alpha = color.a as u32;
+    for (my, row) in mask.chunks_exact(mw).enumerate() {
+        let py = y + my as i32;
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        for (mx, &coverage) in row.iter().enumerate() {
+            let px = x + mx as i32;
+            if px < 0 || px >= width as i32 {
+                continue;
+            }
+            let alpha = coverage as u32 * color_alpha / 255;
+            if alpha == 0 {
+                continue;
+            }
+            let idx = (py as usize * width + px as usize) * 4;
+            if alpha == 255 {
+                bgra[idx] = color.b;
+                bgra[idx + 1] = color.g;
+                bgra[idx + 2] = color.r;
+            } else {
+                let inv = 255 - alpha;
+                bgra[idx] = ((color.b as u32 * alpha + bgra[idx] as u32 * inv) / 255) as u8;
+                bgra[idx + 1] = ((color.g as u32 * alpha + bgra[idx + 1] as u32 * inv) / 255) as u8;
+                bgra[idx + 2] = ((color.r as u32 * alpha + bgra[idx + 2] as u32 * inv) / 255) as u8;
+            }
+            bgra[idx + 3] = 255;
+        }
+    }
 }
 
 /// 测量单行文本输入光标 `|` 视觉中心相对 `rasterize_text_mask` 掩码左上角的像素偏移 `(cx, cy)`，

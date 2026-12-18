@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustpin_core::{PhysicalRect, Rgba};
 use rustpin_ocr::{
-    AiApiProtocol, AiVisionOcrConfig, LocalOcrConfig, OcrConfig, OcrProviderKind, PpOcrConfig,
+    AiApiProtocol, AiTranslatorConfig, AiVisionOcrConfig, FreeTranslateChannel, LocalOcrConfig,
+    OcrConfig, OcrProviderKind, PpOcrConfig, TranslateConfig, TranslateEngineKind,
     WindowsOcrConfig,
 };
 use rustpin_platform::{
@@ -122,6 +123,16 @@ pub struct AppConfig {
     pub ai_ocr_endpoint: String,
     pub ai_ocr_model: String,
     pub ai_ocr_api_key: String,
+    /// 独立翻译引擎：`auto` / `ai` / `free`。
+    pub translate_engine: String,
+    pub translate_protocol: String,
+    pub translate_endpoint: String,
+    pub translate_model: String,
+    pub translate_api_key: String,
+    /// 目标语言：`auto` / `zh-CN` / `en` / `ja` / `ko`。
+    pub translate_target_lang: String,
+    /// 免 Key 在线翻译首选渠道：`bing` / `google`，失败时自动切换另一渠道。
+    pub translate_free_priority: String,
     pub auto_start: bool,
     /// 是否在启动进入系统托盘后显示提示通知。
     pub notify_on_startup: bool,
@@ -160,6 +171,8 @@ pub struct AppConfig {
     pub hotkey_delayed_capture: String,
     pub hotkey_pin: String,
     pub hotkey_toggle_pins: String,
+    /// 全局翻译截图快捷键：空表示使用默认 `Ctrl+Alt+T`。
+    pub hotkey_translate: String,
     pub recent_colors: Vec<String>,
     pub last_selection: Option<PhysicalRect>,
     pub annotation: AnnotationPrefs,
@@ -195,6 +208,13 @@ impl Default for AppConfig {
             ai_ocr_endpoint: String::new(),
             ai_ocr_model: String::new(),
             ai_ocr_api_key: String::new(),
+            translate_engine: "auto".into(),
+            translate_protocol: "openai".into(),
+            translate_endpoint: String::new(),
+            translate_model: String::new(),
+            translate_api_key: String::new(),
+            translate_target_lang: "auto".into(),
+            translate_free_priority: "bing".into(),
             auto_start: false,
             notify_on_startup: true,
             theme_button_color: "#2589FF".into(),
@@ -219,6 +239,7 @@ impl Default for AppConfig {
             hotkey_delayed_capture: String::new(),
             hotkey_pin: String::new(),
             hotkey_toggle_pins: String::new(),
+            hotkey_translate: String::new(),
             recent_colors: Vec::new(),
             last_selection: None,
             annotation: AnnotationPrefs::default(),
@@ -457,6 +478,25 @@ impl AppConfig {
         }
     }
 
+    /// 将应用持久化配置转换为独立的翻译运行时配置。
+    pub fn to_translate_config(&self) -> TranslateConfig {
+        TranslateConfig {
+            engine: match self.translate_engine.as_str() {
+                "ai" => TranslateEngineKind::Ai,
+                "free" => TranslateEngineKind::Free,
+                _ => TranslateEngineKind::Auto,
+            },
+            ai: AiTranslatorConfig {
+                protocol: AiApiProtocol::from_key(&self.translate_protocol),
+                endpoint: self.translate_endpoint.trim().to_string(),
+                api_key: self.translate_api_key.trim().to_string(),
+                model: self.translate_model.trim().to_string(),
+            },
+            target_lang: self.translate_target_lang.clone(),
+            free_priority: FreeTranslateChannel::from_key(&self.translate_free_priority),
+        }
+    }
+
     /// 按当前命名格式生成自动保存截图的文件名（不含目录）。
     pub fn format_auto_save_filename(&self) -> String {
         let prefix = if self.file_prefix.trim().is_empty() {
@@ -499,6 +539,7 @@ impl AppConfig {
     pub fn to_toml_string_redacted(&self) -> String {
         let mut copy = self.clone();
         copy.ai_ocr_api_key.clear();
+        copy.translate_api_key.clear();
         copy.to_toml_string()
     }
 
@@ -570,6 +611,34 @@ impl AppConfig {
         out.push_str(&format!(
             "ai_ocr_api_key = \"{}\"\n",
             escape_toml(&self.ai_ocr_api_key)
+        ));
+        out.push_str(&format!(
+            "translate_engine = \"{}\"\n",
+            escape_toml(&self.translate_engine)
+        ));
+        out.push_str(&format!(
+            "translate_protocol = \"{}\"\n",
+            escape_toml(&self.translate_protocol)
+        ));
+        out.push_str(&format!(
+            "translate_endpoint = \"{}\"\n",
+            escape_toml(&self.translate_endpoint)
+        ));
+        out.push_str(&format!(
+            "translate_model = \"{}\"\n",
+            escape_toml(&self.translate_model)
+        ));
+        out.push_str(&format!(
+            "translate_api_key = \"{}\"\n",
+            escape_toml(&self.translate_api_key)
+        ));
+        out.push_str(&format!(
+            "translate_target_lang = \"{}\"\n",
+            escape_toml(&self.translate_target_lang)
+        ));
+        out.push_str(&format!(
+            "translate_free_priority = \"{}\"\n",
+            escape_toml(&self.translate_free_priority)
         ));
         out.push_str(&format!("auto_start = {}\n", self.auto_start));
         out.push_str(&format!("notify_on_startup = {}\n", self.notify_on_startup));
@@ -659,6 +728,10 @@ impl AppConfig {
         out.push_str(&format!(
             "hotkey_toggle_pins = \"{}\"\n",
             escape_toml(&self.hotkey_toggle_pins)
+        ));
+        out.push_str(&format!(
+            "hotkey_translate = \"{}\"\n",
+            escape_toml(&self.hotkey_translate)
         ));
         if !self.recent_colors.is_empty() {
             out.push_str(&format!(
@@ -910,6 +983,33 @@ impl AppConfig {
                 "ai_ocr_endpoint" => cfg.ai_ocr_endpoint = unescape_toml(val),
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
+                "translate_engine" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "auto" | "ai" | "free") {
+                        cfg.translate_engine = s;
+                    }
+                }
+                "translate_protocol" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "openai" | "ollama" | "anthropic") {
+                        cfg.translate_protocol = s;
+                    }
+                }
+                "translate_endpoint" => cfg.translate_endpoint = unescape_toml(val),
+                "translate_model" => cfg.translate_model = unescape_toml(val),
+                "translate_api_key" => cfg.translate_api_key = unescape_toml(val),
+                "translate_target_lang" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "auto" | "zh-CN" | "en" | "ja" | "ko") {
+                        cfg.translate_target_lang = s;
+                    }
+                }
+                "translate_free_priority" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "bing" | "google") {
+                        cfg.translate_free_priority = s;
+                    }
+                }
                 "hotkey_capture" => cfg.hotkey_capture = unescape_toml(val),
                 "hotkey_capture_extra" => {
                     let s = unescape_toml(val);
@@ -925,6 +1025,7 @@ impl AppConfig {
                 "hotkey_delayed_capture" => cfg.hotkey_delayed_capture = unescape_toml(val),
                 "hotkey_pin" => cfg.hotkey_pin = unescape_toml(val),
                 "hotkey_toggle_pins" => cfg.hotkey_toggle_pins = unescape_toml(val),
+                "hotkey_translate" => cfg.hotkey_translate = unescape_toml(val),
                 "recent_colors" => {
                     let s = unescape_toml(val);
                     cfg.recent_colors = s
@@ -1555,6 +1656,13 @@ mod tests {
             ai_ocr_endpoint: "https://api.example.com/v1/chat/completions".into(),
             ai_ocr_model: "gpt-4o-mini".into(),
             ai_ocr_api_key: "sk-test-123".into(),
+            translate_engine: "ai".into(),
+            translate_protocol: "anthropic".into(),
+            translate_endpoint: "https://api.example.com/v1/messages".into(),
+            translate_model: "claude-sonnet-5-5".into(),
+            translate_api_key: "sk-translate-123".into(),
+            translate_target_lang: "ja".into(),
+            translate_free_priority: "google".into(),
             auto_start: true,
             notify_on_startup: false,
             update_source: "github".into(),
@@ -1575,6 +1683,7 @@ mod tests {
             hotkey_delayed_capture: "Ctrl+Shift+F8".into(),
             hotkey_pin: "Ctrl+Alt+P".into(),
             hotkey_toggle_pins: "Ctrl+Shift+H".into(),
+            hotkey_translate: "Ctrl+Alt+Y".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],
             theme_button_color: "#123456".into(),
             theme_button_hover_color: "#234567".into(),
@@ -1631,6 +1740,8 @@ mod tests {
         let redacted = AppConfig::from_toml_str(&cfg.to_toml_string_redacted());
         assert!(redacted.ai_ocr_api_key.is_empty());
         assert_eq!(redacted.ai_ocr_endpoint, cfg.ai_ocr_endpoint);
+        assert!(redacted.translate_api_key.is_empty());
+        assert_eq!(redacted.translate_endpoint, cfg.translate_endpoint);
     }
 
     #[test]
