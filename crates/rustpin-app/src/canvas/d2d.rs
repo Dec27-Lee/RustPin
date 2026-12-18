@@ -403,7 +403,10 @@ pub(super) fn render_canvas_d2d(
                             dc_rt,
                             brush,
                             *rect,
-                            Rgba::new(0x25, 0x89, 0xFF, 0xE6),
+                            Rgba {
+                                a: 0xE6,
+                                ..crate::theme::ACCENT
+                            },
                             1.5,
                             sub_origin,
                         );

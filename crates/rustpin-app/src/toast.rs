@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use rustpin_core::{PhysicalRect, Rgba};
+use rustpin_core::PhysicalRect;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
@@ -34,8 +34,8 @@ use crate::render::Surface;
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, SUCCESS_GREEN, SUCCESS_SOFT, TEXT_HINT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER,
-    TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    ACCENT, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
+    TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
 };
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
@@ -508,7 +508,7 @@ fn close_pill_in(slot: &'static std::thread::LocalKey<RefCell<Option<PillState>>
 }
 
 /// 在屏幕正中弹出单行紧凑胶囊提示：宽度随文字自适应，深色底白字，
-/// 无图标、无关闭按钮，2 秒自动消失。用于「已复制到剪贴板」这类即时反馈。
+/// 无图标、无关闭按钮，2 秒自动消失。
 pub fn show_pill_toast(text: String) {
     show_pill_toast_ms(text, PILL_MS);
 }
@@ -587,13 +587,13 @@ fn show_pill(text: String, ms: u32, kind: PillKind) {
     } else {
         (primary_work_area(), window_scale_factor(HWND::default()))
     };
-    let padding = if copied { 72.0 } else { 44.0 };
+    let padding = if copied { 56.0 } else { 44.0 };
     let width_dp = if countdown {
-        244.0
+        224.0
     } else {
         text.chars().count() as f32 * 16.0 + padding
     };
-    let height_dp = if countdown { 56.0 } else { 42.0 };
+    let height_dp = if countdown { 54.0 } else { 40.0 };
     let width = (width_dp * scale).round() as i32;
     let height = (height_dp * scale).round() as i32;
     let x = work.left + (work.right - work.left - width) / 2;
@@ -626,11 +626,7 @@ fn show_pill(text: String, ms: u32, kind: PillKind) {
         return;
     };
 
-    let radius = if countdown {
-        (16.0 * scale).round() as i32
-    } else {
-        height / 2
-    };
+    let radius = (12.0 * scale).round() as i32;
     apply_rounded_window_region(hwnd, width, height, radius.max(1));
     let state = PillState {
         hwnd,
@@ -701,34 +697,35 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
         st.bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     }
     let copied = matches!(st.kind, PillKind::Copied(_));
-    let (text, text_y) = {
+    let mut texts = Vec::with_capacity(2);
+    let label_h = (21.0 * s).round() as i32;
+    let inset = (16.0 * s).round() as i32;
+    {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rounded_rect(
-            PhysicalRect::new(0, 0, w as u32, h as u32),
-            0.0,
-            Rgba::new(0x22, 0x22, 0x26, 0xFF),
-        );
+        let card = PhysicalRect::new(0, 0, w as u32, h as u32);
+        surface.fill_rect(0, 0, w, h, FEEDBACK_BG);
+        surface.stroke_rounded_rect(card, 12.0 * s, s, CONTROL_BORDER);
         if copied {
+            surface.fill_circle(24.0 * s, h as f32 / 2.0, 10.0 * s, SUCCESS_SOFT);
             draw_checkmark_icon(
                 &mut surface,
                 24.0 * s,
                 h as f32 / 2.0,
-                22.0 * s,
-                SUCCESS_GREEN,
+                16.0 * s,
+                SUCCESS_TEXT,
             );
         }
         if let PillKind::CaptureDelay { deadline, duration } = st.kind {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let fraction = (remaining.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-            let inset = (20.0 * s).round() as i32;
-            let bar_y = (37.0 * s).round() as i32;
+            let bar_y = (35.0 * s).round() as i32;
             let bar_h = (4.0 * s).round().max(1.0) as u32;
             let bar_w = (w - inset * 2) as u32;
             let radius = bar_h as f32 / 2.0;
             surface.fill_rounded_rect(
                 PhysicalRect::new(inset, bar_y, bar_w, bar_h),
                 radius,
-                Rgba::new(68, 68, 76, 255),
+                crate::theme::TOOLBAR_ACTIVE,
             );
             let filled = (bar_w as f32 * fraction).round() as u32;
             if filled > 0 {
@@ -738,28 +735,43 @@ fn render_pill(st: &mut PillState, hdc: HDC) {
                     ACCENT,
                 );
             }
-            (
-                format!("{} · {} 秒", st.text, remaining.as_secs_f32().ceil() as u32),
-                (8.0 * s).round() as i32,
-            )
+            let seconds_w = (42.0 * s).round() as i32;
+            let seconds_x = w - inset - seconds_w;
+            let label_y = (7.0 * s).round() as i32;
+            texts.push(TextRun {
+                x: inset,
+                y: label_y,
+                width: seconds_x - inset,
+                height: label_h,
+                text: st.text.clone(),
+                style: TextStyle::UiBodySemibold,
+                align: TextAlign::Left,
+                color: TOOLBAR_ICON,
+            });
+            texts.push(TextRun {
+                x: seconds_x,
+                y: label_y,
+                width: seconds_w,
+                height: label_h,
+                text: format!("{} 秒", remaining.as_secs_f32().ceil() as u32),
+                style: TextStyle::UiBodySemibold,
+                align: TextAlign::Center,
+                color: ACCENT,
+            });
         } else {
-            (
-                st.text.clone(),
-                ((h as f32 - 21.0 * s) * 0.5).round() as i32,
-            )
+            let text_inset = if copied { (40.0 * s).round() as i32 } else { 0 };
+            texts.push(TextRun {
+                x: text_inset,
+                y: (h - label_h) / 2,
+                width: w - text_inset,
+                height: label_h,
+                text: st.text.clone(),
+                style: TextStyle::UiBodySemibold,
+                align: TextAlign::Center,
+                color: TOOLBAR_ICON,
+            });
         }
-    };
-    let text_inset = if copied { (27.0 * s).round() as i32 } else { 0 };
-    let texts = vec![TextRun {
-        x: text_inset,
-        y: text_y,
-        width: w - text_inset,
-        height: (21.0 * s).round() as i32,
-        text,
-        style: TextStyle::UiBodySemibold,
-        align: TextAlign::Center,
-        color: WHITE,
-    }];
+    }
     blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
 }
 

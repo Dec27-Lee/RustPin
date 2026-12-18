@@ -17,9 +17,8 @@ use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
 use crate::text::{TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, ACCENT, CONTROL_BORDER, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER,
-    SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TEXT_MUTED, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON,
-    TOOLBAR_ICON_DISABLED, WHITE,
+    PanelTheme, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT,
+    TEXT_HINT, TEXT_MUTED, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
 };
 
 use super::{
@@ -334,7 +333,7 @@ impl PageCtx<'_, '_> {
         self.surface
             .fill_rounded_rect(well_rc, self.pt.ctrl_radius, PANEL_CANVAS_BG);
         self.surface
-            .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, TOOLBAR_BORDER);
+            .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, self.pt.border);
 
         let trimmed = value.trim();
         let is_empty = trimmed.is_empty();
@@ -452,9 +451,9 @@ impl PageCtx<'_, '_> {
                 let is_hov = self.hovered == Some(id);
                 let bg = if is_hov { TOOLBAR_HOVER } else { WHITE };
                 let border = if is_hov || visible {
-                    ACCENT
+                    self.pt.accent
                 } else {
-                    CONTROL_BORDER
+                    self.pt.control_border
                 };
                 self.surface.fill_rounded_rect(erc, self.pt.ctrl_radius, bg);
                 self.surface
@@ -466,7 +465,7 @@ impl PageCtx<'_, '_> {
                     s,
                     visible,
                     if visible || is_hov {
-                        ACCENT
+                        self.pt.accent
                     } else {
                         TOOLBAR_ICON
                     },
@@ -509,6 +508,11 @@ pub(super) fn draw_overlay_layer(
     overlay_hits: &mut Vec<HitItem>,
 ) {
     let s = snap.scale;
+    let pt = PanelTheme {
+        accent: snap.config.theme_accent_rgba(),
+        border: snap.config.theme_border_color_rgba(),
+        ..PanelTheme::for_scale(s)
+    };
 
     // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
     overlay_surface.fill_rect(
@@ -524,7 +528,7 @@ pub(super) fn draw_overlay_layer(
             snap.header_h - 1,
             (snap.width - snap.side_w - 1).max(0),
             1,
-            TOOLBAR_BORDER,
+            snap.config.theme_border_color_rgba(),
         );
     }
     let title_h = (34.0 * s).round() as i32;
@@ -709,7 +713,7 @@ pub(super) fn draw_overlay_layer(
     let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
     overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
-    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, TOOLBAR_BORDER);
+    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
     for (i, label) in labels.iter().enumerate() {
         let opt_rect = PhysicalRect::new(
@@ -722,7 +726,7 @@ pub(super) fn draw_overlay_layer(
         let is_sel = i == selected_idx;
         let is_hov = snap.hovered == Some(id);
         if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, ACCENT);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
         } else if is_hov {
             overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, TOOLBAR_HOVER);
         }

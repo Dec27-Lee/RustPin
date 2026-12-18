@@ -1,6 +1,6 @@
 //! 录屏开始前的屏幕中央倒计时（3 → 2 → 1）。
 //!
-//! 无边框、点击穿透、置顶的圆形浮窗，深色底 + 白色大数字，位于录制区域中心。
+//! 点击穿透、置顶的浅色浮窗，位于录制区域中心。
 //! 由 `record_ui` 在进入 / 递减 / 退出倒计时阶段时驱动。
 
 use std::cell::RefCell;
@@ -12,9 +12,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FW_BOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    EndPaint, FillRect, FrameRgn, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, FW_BOLD, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -24,7 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS: PCWSTR = w!("RustPin.CountdownWindow");
-const SIZE: f32 = 180.0;
+use crate::floating_ui::rgba_to_colorref;
+use crate::theme::{ACCENT, CONTROL_BORDER, FEEDBACK_BG};
+
+const SIZE: f32 = 112.0;
 
 static REGISTER: Once = Once::new();
 
@@ -32,6 +35,8 @@ struct State {
     hwnd: HWND,
     remaining: u32,
     size: i32,
+    radius: i32,
+    border_width: i32,
 }
 
 thread_local! {
@@ -72,6 +77,7 @@ pub fn show(remaining: u32, center: PhysicalPoint) {
 
     let scale = crate::floating_ui::window_scale_factor(HWND::default());
     let size = (SIZE * scale).round() as i32;
+    let radius = (18.0 * scale).round() as i32;
     let x = center.x - size / 2;
     let y = center.y - size / 2;
     let Ok(hwnd) = (unsafe {
@@ -95,10 +101,9 @@ pub fn show(remaining: u32, center: PhysicalPoint) {
     };
 
     unsafe {
-        // 裁成圆形：窗口本身就是圆，不需要分层透明。
-        let region = CreateRoundRectRgn(0, 0, size + 1, size + 1, size, size);
-        if !region.is_invalid() {
-            let _ = SetWindowRgn(hwnd, region, true);
+        let region = CreateRoundRectRgn(0, 0, size, size, radius * 2, radius * 2);
+        if !region.is_invalid() && SetWindowRgn(hwnd, region, true) == 0 {
+            let _ = DeleteObject(region);
         }
     }
 
@@ -107,6 +112,8 @@ pub fn show(remaining: u32, center: PhysicalPoint) {
             hwnd,
             remaining,
             size,
+            radius,
+            border_width: scale.round().max(1.0) as i32,
         })
     });
     warn!(remaining, x, y, size, "countdown window shown");
@@ -158,10 +165,16 @@ fn paint(st: &State, hdc: HDC) {
             right: st.size,
             bottom: st.size,
         };
-        // 深色圆底（窗口已被裁成圆形）。
-        let brush = CreateSolidBrush(COLORREF(0x0024_2220));
+        let brush = CreateSolidBrush(COLORREF(rgba_to_colorref(FEEDBACK_BG)));
         FillRect(hdc, &rc, brush);
         let _ = DeleteObject(brush);
+        let region = CreateRoundRectRgn(0, 0, st.size, st.size, st.radius * 2, st.radius * 2);
+        if !region.is_invalid() {
+            let border = CreateSolidBrush(COLORREF(rgba_to_colorref(CONTROL_BORDER)));
+            let _ = FrameRgn(hdc, region, border, st.border_width, st.border_width);
+            let _ = DeleteObject(border);
+            let _ = DeleteObject(region);
+        }
 
         let font = CreateFontW(
             -(st.size as f32 * 0.48) as i32,
@@ -181,15 +194,10 @@ fn paint(st: &State, hdc: HDC) {
         );
         let old = SelectObject(hdc, font);
         let _ = SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        SetTextColor(hdc, COLORREF(rgba_to_colorref(ACCENT)));
         let text = st.remaining.to_string();
         let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rect = RECT {
-            left: 0,
-            top: (st.size as f32 * 0.04) as i32,
-            right: st.size,
-            bottom: st.size,
-        };
+        let mut rect = rc;
         DrawTextW(
             hdc,
             &mut wide,

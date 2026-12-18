@@ -23,6 +23,7 @@ use windows::Win32::System::Registry::{
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
 };
+use crate::theme;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -122,6 +123,14 @@ pub struct AppConfig {
     pub ai_ocr_model: String,
     pub ai_ocr_api_key: String,
     pub auto_start: bool,
+    /// 设置中心主按钮色，支持 #RRGGBB 或 #RRGGBBAA。
+    pub theme_button_color: String,
+    /// 主按钮悬停色。
+    pub theme_button_hover_color: String,
+    /// 卡片、弹层和下拉菜单边框色。
+    pub theme_border_color: String,
+    /// 输入框、次级按钮和复选框边界色。
+    pub theme_control_border_color: String,
     /// 检查更新源：`cnb` / `github`。
     pub update_source: String,
     /// 启动时自动检查新版本并展示托盘/红点/桌面提醒（关闭后仍可手动检查更新）。
@@ -171,6 +180,10 @@ impl Default for AppConfig {
             ai_ocr_model: String::new(),
             ai_ocr_api_key: String::new(),
             auto_start: false,
+            theme_button_color: "#2589FF".into(),
+            theme_button_hover_color: "#1976EB".into(),
+            theme_border_color: "#E2E6ED".into(),
+            theme_control_border_color: "#D8DEE8".into(),
             update_source: "cnb".into(),
             auto_check_update: true,
             ignored_update_version: String::new(),
@@ -367,6 +380,26 @@ impl AppConfig {
     }
 
     /// 导出脱敏配置（清除 AI API Key，适合备份分享）。
+    /// 读取配置中的主按钮色，手动编辑出错时回退默认蓝。
+    pub fn theme_accent_rgba(&self) -> Rgba {
+        parse_theme_color(&self.theme_button_color).unwrap_or(theme::ACCENT)
+    }
+
+    /// 读取配置中的主按钮悬停色。
+    pub fn theme_accent_hover_rgba(&self) -> Rgba {
+        parse_theme_color(&self.theme_button_hover_color).unwrap_or(theme::ACCENT_HOVER)
+    }
+
+    /// 读取配置中的卡片和弹出层边框色。
+    pub fn theme_border_color_rgba(&self) -> Rgba {
+        parse_theme_color(&self.theme_border_color).unwrap_or(theme::TOOLBAR_BORDER)
+    }
+
+    /// 读取配置中的输入框、次级按钮边界色。
+    pub fn theme_control_border_color_rgba(&self) -> Rgba {
+        parse_theme_color(&self.theme_control_border_color).unwrap_or(theme::CONTROL_BORDER)
+    }
+
     pub fn to_toml_string_redacted(&self) -> String {
         let mut copy = self.clone();
         copy.ai_ocr_api_key.clear();
@@ -443,6 +476,22 @@ impl AppConfig {
             escape_toml(&self.ai_ocr_api_key)
         ));
         out.push_str(&format!("auto_start = {}\n", self.auto_start));
+        out.push_str(&format!(
+            "theme_button_color = \"{}\"\n",
+            escape_toml(&self.theme_button_color)
+        ));
+        out.push_str(&format!(
+            "theme_button_hover_color = \"{}\"\n",
+            escape_toml(&self.theme_button_hover_color)
+        ));
+        out.push_str(&format!(
+            "theme_border_color = \"{}\"\n",
+            escape_toml(&self.theme_border_color)
+        ));
+        out.push_str(&format!(
+            "theme_control_border_color = \"{}\"\n",
+            escape_toml(&self.theme_control_border_color)
+        ));
         out.push_str(&format!(
             "update_source = \"{}\"\n",
             escape_toml(&self.update_source)
@@ -692,6 +741,18 @@ impl AppConfig {
                         cfg.ai_ocr_protocol = s;
                     }
                 }
+                "theme_button_color" => {
+                    cfg.theme_button_color = normalize_theme_color(val, "#2589FF")
+                }
+                "theme_button_hover_color" => {
+                    cfg.theme_button_hover_color = normalize_theme_color(val, "#1976EB")
+                }
+                "theme_border_color" => {
+                    cfg.theme_border_color = normalize_theme_color(val, "#E2E6ED")
+                }
+                "theme_control_border_color" => {
+                    cfg.theme_control_border_color = normalize_theme_color(val, "#D8DEE8")
+                }
                 "update_source" => {
                     let s = unescape_toml(val);
                     if matches!(s.as_str(), "auto" | "cnb" | "github") {
@@ -751,13 +812,13 @@ impl AppConfig {
                 "anno_palette" => {
                     let s = unescape_toml(val);
                     let parsed: Vec<Rgba> =
-                        s.split(',').filter_map(parse_hex_rgb).take(6).collect();
+                        s.split(',').filter_map(parse_theme_color).take(6).collect();
                     if parsed.len() == 6 {
                         cfg.annotation.palette.copy_from_slice(&parsed);
                     }
                 }
                 "anno_color" => {
-                    if let Some(c) = parse_hex_rgb(&unescape_toml(val)) {
+                    if let Some(c) = parse_theme_color(&unescape_toml(val)) {
                         cfg.annotation.color = c;
                     }
                 }
@@ -844,7 +905,7 @@ impl AppConfig {
                     }
                 }
                 "anno_watermark_color" => {
-                    if let Some(c) = parse_hex_rgb(&unescape_toml(val)) {
+                    if let Some(c) = parse_theme_color(&unescape_toml(val)) {
                         cfg.annotation.watermark_color = c;
                     }
                 }
@@ -1176,6 +1237,12 @@ fn unescape_toml(raw: &str) -> String {
     inner.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
+/// 校验配置中的主题色，坏值回退默认蓝或浅灰，避免手改配置后界面丢失颜色。
+pub fn normalize_theme_color(raw: &str, fallback: &str) -> String {
+    parse_theme_color(&unescape_toml(raw))
+        .map(format_hex_rgb)
+        .unwrap_or_else(|| fallback.into())
+}
 fn format_hex_rgb(c: Rgba) -> String {
     if c.a == 255 {
         format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
@@ -1184,7 +1251,7 @@ fn format_hex_rgb(c: Rgba) -> String {
     }
 }
 
-fn parse_hex_rgb(s: &str) -> Option<Rgba> {
+pub fn parse_theme_color(s: &str) -> Option<Rgba> {
     let hex = s.trim().strip_prefix('#')?;
     match hex.len() {
         6 => {
@@ -1351,6 +1418,10 @@ mod tests {
             hotkey_pin: "Ctrl+Alt+P".into(),
             hotkey_toggle_pins: "Ctrl+Shift+H".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],
+            theme_button_color: "#123456".into(),
+            theme_button_hover_color: "#234567".into(),
+            theme_border_color: "#345678".into(),
+            theme_control_border_color: "#456789".into(),
             last_selection: Some(PhysicalRect::new(100, 200, 640, 480)),
             annotation: AnnotationPrefs {
                 palette: [
@@ -1399,6 +1470,25 @@ mod tests {
         assert_eq!(redacted.ai_ocr_endpoint, cfg.ai_ocr_endpoint);
     }
 
+    #[test]
+    fn theme_color_config_parses_and_falls_back() {
+        let cfg = AppConfig::from_toml_str(
+            "theme_button_color = \"#336699CC\"\n\
+             theme_button_hover_color = \"bad\"\n\
+             theme_border_color = \"#AABBCC\"\n\
+             theme_control_border_color = \"#112233\"\n",
+        );
+        assert_eq!(cfg.theme_accent_rgba(), Rgba::new(0x33, 0x66, 0x99, 0xCC));
+        assert_eq!(cfg.theme_accent_hover_rgba(), theme::ACCENT_HOVER);
+        assert_eq!(
+            cfg.theme_border_color_rgba(),
+            Rgba::new(0xAA, 0xBB, 0xCC, 0xFF)
+        );
+        assert_eq!(
+            cfg.theme_control_border_color_rgba(),
+            Rgba::new(0x11, 0x22, 0x33, 0xFF)
+        );
+    }
     #[test]
     fn push_recent_color_deduplicates_and_caps_at_ten() {
         let mut cfg = AppConfig::default();

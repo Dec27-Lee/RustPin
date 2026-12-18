@@ -1,7 +1,7 @@
 //! 桌面悬浮贴图窗口模块。
 //!
 //! 采用 Win32 逐像素透明分层窗口（`UpdateLayeredWindow` + 预乘 BGRA）渲染：
-//! - 默认采用 PixPin 风格紧贴截图边缘的 `1px` 主题蓝细边框 + 柔和蓝色外发光阴影，
+//! - 默认采用紧贴截图边缘的 `1px` 主题色边框和柔和光晕，
 //!   零多余白边留白，在深色代码编辑器与浅色网页上均能清晰浮出原画面，
 //!   同时保证复制/保存/OCR/二次标注始终输出 100% 原始像素；
 //! - 支持滚轮平滑缩放（20%–500%）、右键菜单或 `Ctrl+滚轮` 调透明度、右键旋转/镜像/折叠/置顶/鼠标穿透，
@@ -46,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::floating_ui::{track_mouse_leave, WM_MOUSELEAVE};
 use crate::text::{draw_multiline_text, measure_multiline_text};
+use crate::theme::{ACCENT, ACCENT_ON_DARK, FLOATING_BG, TEXT_HINT, TEXT_SECONDARY, TOOLBAR_ICON};
 
 pub const WM_PIN_ANNOTATE: u32 = WM_USER + 205;
 
@@ -113,7 +114,7 @@ struct PinChromeMetrics {
 impl PinChromeMetrics {
     const fn for_style(elevated: bool) -> Self {
         if elevated {
-            // 参考 PixPin 贴图效果：紧贴原图的 1px 主题蓝边框 + 四周柔和对称蓝色外发光光晕，零多余白边。
+            // 紧贴原图的主题色边框和光晕无需额外白边。
             Self {
                 shadow_x: 12,
                 shadow_top: 12,
@@ -1132,7 +1133,7 @@ unsafe fn present_layered_pin(hwnd: HWND, state: &PinState, pos: Option<POINT>) 
     let _ = ReleaseDC(HWND::default(), screen_dc);
 }
 
-/// 纯软件合成贴图悬浮外框的预乘 BGRA 图像（紧贴原图的 1px 精致细框 + 柔和蓝色外发光投影）。
+/// 合成贴图边框和光晕的预乘 BGRA 图像。
 fn compose_pin_card_premul(
     frame: &CapturedFrame,
     img_w: i32,
@@ -1160,32 +1161,29 @@ fn compose_pin_card_premul(
     let img_x = m.img_offset_x();
     let img_y = m.img_offset_y();
 
-    // 边框与外发光配色：
-    // - 蓝光晕模式（默认）置顶时采用清澈主题蓝细边框 + 对称蓝色光晕，深色/浅色屏幕均可清晰分离；
-    // - 取消置顶或极简模式采用低饱和中性灰影。
-    let use_blue_glow = elevated_card && topmost;
-    let border_rgb: (f32, f32, f32, f32) = if hovered {
-        (66.0, 152.0, 255.0, 0.98)
-    } else if use_blue_glow {
-        (43.0, 127.0, 255.0, 0.94)
+    let use_accent_glow = elevated_card && topmost;
+    let (border, border_alpha) = if hovered {
+        (ACCENT_ON_DARK, 0.98)
+    } else if use_accent_glow {
+        (ACCENT, 0.94)
     } else if topmost {
-        (110.0, 124.0, 145.0, 0.80)
+        (TEXT_HINT, 0.80)
     } else {
-        (134.0, 146.0, 165.0, 0.72)
+        (TEXT_SECONDARY, 0.72)
     };
 
-    let (glow_r, glow_g, glow_b, glow_peak, glow_sigma) = if use_blue_glow {
+    let (glow, glow_peak, glow_sigma) = if use_accent_glow {
         if hovered {
-            (46.0f32, 138.0f32, 255.0f32, 0.60f32, 5.1f32)
+            (ACCENT_ON_DARK, 0.60, 5.1)
         } else {
-            (37.0f32, 124.0f32, 255.0f32, 0.48f32, 4.7f32)
+            (ACCENT, 0.48, 4.7)
         }
     } else if elevated_card {
-        (24.0, 32.0, 48.0, 0.28, 4.8)
+        (FLOATING_BG, 0.28, 4.8)
     } else {
-        (15.0, 23.0, 42.0, 0.20, 3.4)
+        (TOOLBAR_ICON, 0.20, 3.4)
     };
-    let dark_ambient_peak = if use_blue_glow { 0.14f32 } else { 0.0f32 };
+    let dark_ambient_peak = if use_accent_glow { 0.14f32 } else { 0.0f32 };
 
     // 第一阶段：绘制外圈柔和外发光投影与紧贴截图的 1px 精致边框（跳过内部截图区，零多余开销）。
     for py in 0..win_h {
@@ -1216,29 +1214,29 @@ fn compose_pin_card_premul(
                     let d_amb = sd_rounded_box(dx_card, dy_amb, m.card_radius).max(0.0);
                     let aa = dark_ambient_peak * (-(d_amb / 4.2).powf(1.6)).exp();
                     if aa > 0.002 {
-                        dst_r = 10.0 * aa;
-                        dst_g = 18.0 * aa;
-                        dst_b = 35.0 * aa;
+                        dst_r = f32::from(FLOATING_BG.r) * aa;
+                        dst_g = f32::from(FLOATING_BG.g) * aa;
+                        dst_b = f32::from(FLOATING_BG.b) * aa;
                         dst_a = aa;
                     }
                 }
-                // 再叠加平滑蓝光晕（或中性柔和投影）。
+                // 再叠加主题光晕或中性投影。
                 let ga = glow_peak * (-(d_out / glow_sigma).powf(1.55)).exp();
                 if ga > 0.002 {
                     let inv = 1.0 - ga;
-                    dst_r = glow_r * ga + dst_r * inv;
-                    dst_g = glow_g * ga + dst_g * inv;
-                    dst_b = glow_b * ga + dst_b * inv;
+                    dst_r = f32::from(glow.r) * ga + dst_r * inv;
+                    dst_g = f32::from(glow.g) * ga + dst_g * inv;
+                    dst_b = f32::from(glow.b) * ga + dst_b * inv;
                     dst_a = ga + dst_a * inv;
                 }
             }
 
             if card_cov > 0.0 {
-                let ba = border_rgb.3 * card_cov;
+                let ba = border_alpha * card_cov;
                 let inv_b = 1.0 - ba;
-                dst_r = border_rgb.0 * ba + dst_r * inv_b;
-                dst_g = border_rgb.1 * ba + dst_g * inv_b;
-                dst_b = border_rgb.2 * ba + dst_b * inv_b;
+                dst_r = f32::from(border.r) * ba + dst_r * inv_b;
+                dst_g = f32::from(border.g) * ba + dst_g * inv_b;
+                dst_b = f32::from(border.b) * ba + dst_b * inv_b;
                 dst_a = ba + dst_a * inv_b;
             }
 
@@ -1505,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn elevated_pin_card_keeps_premul_invariant_and_blue_glow_border() {
+    fn elevated_pin_card_keeps_premul_invariant_and_theme_glow_border() {
         // 模拟深色截图（例如 VS Code 编辑器区域）
         let w = 64u32;
         let h = 48u32;
@@ -1525,16 +1523,16 @@ mod tests {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
 
-        // 2. 紧贴原图的 1px 边框为清晰蓝色（B 通道明显高于 R 通道）
+        // 2. 紧贴原图的边框使用主题蓝。
         let border_idx = (m.shadow_top as usize * win_w as usize + (win_w / 2) as usize) * 4;
         assert!(buf[border_idx + 3] > 200);
         assert!(buf[border_idx] > buf[border_idx + 2] + 100);
 
-        // 3. 外圈存在平滑蓝色外发光投影
+        // 3. 外圈存在柔和的蓝色投影。
         let glow_idx = ((m.shadow_top - 4) as usize * win_w as usize + (win_w / 2) as usize) * 4;
         assert!(
             buf[glow_idx + 3] > 15 && buf[glow_idx + 3] < 160,
-            "expected soft blue glow alpha, got {}",
+            "expected soft theme glow alpha, got {}",
             buf[glow_idx + 3]
         );
         assert!(buf[glow_idx] > buf[glow_idx + 2]);

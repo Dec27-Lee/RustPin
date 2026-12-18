@@ -1125,7 +1125,7 @@ fn render_preview_window(state: &mut StitchSessionState, hdc: HDC) {
 
     {
         let mut surface = Surface::new(w as usize, h as usize, slice);
-        // 外围蓝色边框（已拼接区域）
+        // 外围主题色边框（已拼接区域）
         surface.fill_rect(0, 0, w, border, ACCENT);
         surface.fill_rect(0, h - border, w, border, ACCENT);
         surface.fill_rect(0, 0, border, h, ACCENT);

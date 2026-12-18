@@ -39,9 +39,9 @@ use crate::icons::draw_checkmark_icon;
 use crate::render::{draw_chevron, draw_toolbar_grip, Surface};
 use crate::text::{measure_text_width, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    PanelTheme, ToolbarTheme, ACCENT, ACCENT_HOVER, CONTROL_BORDER, DANGER_BTN_BG,
-    DANGER_BTN_HOVER, TEXT_HINT, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER,
-    TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, TOOLTIP_KEY_BG, WHITE,
+    PanelTheme, ToolbarTheme, ACCENT, CONTROL_BORDER, DANGER_BTN_BG, DANGER_BTN_HOVER, TEXT_HINT,
+    TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED,
+    TOOLTIP_KEY_BG, WHITE,
 };
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -357,13 +357,23 @@ pub(crate) fn apply_window_app_icon(hwnd: HWND) {
     }
 }
 
+/// 把持久化配置中的按钮与边框颜色合并到面板主题。
+pub(crate) fn panel_theme_for_config(scale: f32, config: &crate::config::AppConfig) -> PanelTheme {
+    PanelTheme {
+        accent: config.theme_accent_rgba(),
+        accent_hover: config.theme_accent_hover_rgba(),
+        border: config.theme_border_color_rgba(),
+        control_border: config.theme_control_border_color_rgba(),
+        ..PanelTheme::for_scale(scale)
+    }
+}
 /// 绘制统一风格的面板白色圆角卡片容器。
 pub(crate) fn draw_panel_card(surface: &mut Surface<'_>, rect: PhysicalRect, pt: PanelTheme) {
     surface.fill_rounded_rect(rect, pt.card_radius, WHITE);
-    surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, TOOLBAR_BORDER);
+    surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, pt.border);
 }
 
-/// 绘制现代化蓝色圆角复选框（选中时填充强调蓝并绘制抗锯齿白色对勾）。
+/// 绘制圆角复选框（选中时使用主题色和白色对勾）。
 pub(crate) fn draw_modern_checkbox(
     surface: &mut Surface<'_>,
     x: i32,
@@ -376,7 +386,7 @@ pub(crate) fn draw_modern_checkbox(
     let r = PhysicalRect::new(x, cy - sz / 2, sz as u32, sz as u32);
     let radius = 4.5 * pt.scale;
     if checked {
-        surface.fill_rounded_rect(r, radius, if hovered { ACCENT_HOVER } else { ACCENT });
+        surface.fill_rounded_rect(r, radius, if hovered { pt.accent_hover } else { pt.accent });
         let cx = r.x as f32 + sz as f32 * 0.5;
         let cyf = r.y as f32 + sz as f32 * 0.5;
         draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, WHITE);
@@ -386,7 +396,11 @@ pub(crate) fn draw_modern_checkbox(
             r,
             radius,
             (1.2 * pt.scale).max(1.0),
-            if hovered { ACCENT } else { CONTROL_BORDER },
+            if hovered {
+                pt.accent
+            } else {
+                pt.control_border
+            },
         );
     }
 }
@@ -456,18 +470,18 @@ pub(crate) fn draw_modern_button(
             if style.disabled {
                 (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
             } else if style.hovered {
-                (ACCENT_HOVER, None, WHITE)
+                (pt.accent_hover, None, WHITE)
             } else {
-                (ACCENT, None, WHITE)
+                (pt.accent, None, WHITE)
             }
         }
         ButtonVariant::Secondary => {
             if style.disabled {
-                (TOOLBAR_HOVER, Some(TOOLBAR_BORDER), TOOLBAR_ICON_DISABLED)
+                (TOOLBAR_HOVER, Some(pt.border), TOOLBAR_ICON_DISABLED)
             } else if style.hovered {
-                (TOOLBAR_HOVER, Some(CONTROL_BORDER), TOOLBAR_ICON)
+                (TOOLBAR_HOVER, Some(pt.control_border), TOOLBAR_ICON)
             } else {
-                (WHITE, Some(CONTROL_BORDER), TOOLBAR_ICON)
+                (WHITE, Some(pt.control_border), TOOLBAR_ICON)
             }
         }
         ButtonVariant::Danger => {
@@ -722,7 +736,7 @@ thread_local! {
     static FRAME_COLORS: RefCell<HashMap<isize, u32>> = RefCell::new(HashMap::new());
 }
 
-fn rgba_to_colorref(c: Rgba) -> u32 {
+pub(crate) fn rgba_to_colorref(c: Rgba) -> u32 {
     (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16)
 }
 

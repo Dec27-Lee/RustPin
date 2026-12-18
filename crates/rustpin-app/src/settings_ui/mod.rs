@@ -52,15 +52,13 @@ use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
     apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
-    mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle, ButtonVariant, CursorKind,
-    WM_MOUSELEAVE,
+    mouse_point, panel_theme_for_config, track_mouse_leave, window_scale_factor, ButtonStyle,
+    ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, PANEL_CANVAS_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{PANEL_CANVAS_BG, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
     set_cached_available_update, sync_cached_from_check_result, DownloadProgress,
@@ -116,7 +114,7 @@ pub(super) const SNAP_MODE_OPTIONS: [(bool, &str); 2] = [
 ];
 
 pub(super) const PIN_CARD_STYLE_OPTIONS: [(&str, &str); 2] = [
-    ("elevated", "蓝光晕阴影（推荐）"),
+    ("elevated", "主题色光晕（推荐）"),
     ("minimal", "极简柔和灰影"),
 ];
 
@@ -308,6 +306,7 @@ pub(super) enum ControlId {
     OpenConfigDir,
     OpenSaveDir,
     OpenRepository,
+    OpenIssue,
     AutoDetectLocalOcr,
     TestAiOcr,
     CheckUpdate,
@@ -872,7 +871,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         st.bgra.resize(need_bytes, 0);
     }
 
-    let pt = PanelTheme::for_scale(st.scale);
+    let pt = panel_theme_for_config(st.scale, &st.config);
     let s = pt.scale;
     let side_w = pt.sidebar_w;
     let header_h = (60.0 * s).round() as i32;
@@ -889,7 +888,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         // 1. 左右两栏底色与分隔线
         surface.fill_rect(0, 0, side_w, h, WHITE);
         surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
-        surface.fill_rect(side_w, 0, 1, h, TOOLBAR_BORDER);
+        surface.fill_rect(side_w, 0, 1, h, pt.border);
 
         // 2. 左侧导航菜单项
         let nav_pad = (12.0 * s).round() as i32;
@@ -904,7 +903,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
             if active {
-                surface.fill_rounded_rect(rect, 8.0 * s, ACCENT);
+                surface.fill_rounded_rect(rect, 8.0 * s, pt.accent);
             } else if hovered {
                 surface.fill_rounded_rect(rect, 8.0 * s, TOOLBAR_HOVER);
             }
@@ -1661,6 +1660,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             let dir = PathBuf::from(&st.config.save_dir);
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = Command::new("explorer").arg(dir).spawn();
+                        }
+                        Some((ControlId::OpenIssue, _)) => {
+                            st.open_dropdown = None;
+                            let _ = Command::new("explorer")
+                                .arg("https://github.com/just4pepsi/RustPin/issues")
+                                .spawn();
                         }
                         Some((ControlId::OpenRepository, _)) => {
                             st.open_dropdown = None;

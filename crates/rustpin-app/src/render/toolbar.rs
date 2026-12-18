@@ -504,7 +504,10 @@ pub(super) fn draw_toolbar(
         } else if hovered {
             ACCENT_SOFT
         } else {
-            Rgba::new(0x25, 0x89, 0xFF, 0x1A)
+            Rgba {
+                a: 0x1A,
+                ..crate::theme::ACCENT
+            }
         };
         surface.fill_rounded_rect(local, btn_radius, bg);
         if hovered {
@@ -1881,7 +1884,7 @@ fn draw_popover_caret(
     surface.draw_line_aa(cx + half_w, base_y as f32, cx, tip_y, 1.0, TOOLBAR_BORDER);
 }
 
-/// 绘制活动图形的 8 点蓝色方框缩放控点、矩形圆角控点，以及折线绘制/二次编辑时的顶点圆形控点。
+/// 绘制活动图形的 8 点方框缩放控点、矩形圆角控点，以及折线绘制/二次编辑时的顶点圆形控点。
 pub(super) fn draw_active_shape_handles(
     surface: &mut Surface<'_>,
     session: &CaptureSession,
@@ -1895,7 +1898,7 @@ pub(super) fn draw_active_shape_handles(
                 draw_dashed_rect_outline(surface, mrect, mb, scale, ACCENT);
                 let handle_sz = (7.2 * scale).round().max(6.0) as i32;
                 let half = handle_sz / 2;
-                let fill = Rgba::new(0xE8, 0xEC, 0xF3, 0xFF);
+                let fill = crate::theme::TOOLBAR_ACTIVE;
                 let stroke = (1.3 * scale).max(1.2);
                 for handle in ResizeHandle::ALL {
                     let hp = handle.position_on(mrect);
@@ -1981,7 +1984,7 @@ pub(super) fn draw_active_shape_handles(
 
     let handle_sz = (7.2 * scale).round().max(6.0) as i32;
     let half = handle_sz / 2;
-    let fill = Rgba::new(0xE8, 0xEC, 0xF3, 0xFF);
+    let fill = crate::theme::TOOLBAR_ACTIVE;
     let stroke = (1.3 * scale).max(1.2);
     for handle in ResizeHandle::ALL {
         let hp = handle.position_on(rect);

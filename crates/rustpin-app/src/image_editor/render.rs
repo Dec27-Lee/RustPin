@@ -31,8 +31,8 @@ use crate::theme::{
 
 use super::state::{EditorTool, ImageEditorDoc, StripAxisMode, StripOrientation};
 
-const CANVAS_BG: Rgba = Rgba::new(0xF7, 0xF8, 0xFA, 0xFF);
-const CANVAS_DOT: Rgba = Rgba::new(0xD8, 0xDC, 0xE4, 0xFF);
+const CANVAS_BG: Rgba = crate::theme::PANEL_CANVAS_BG;
+const CANVAS_DOT: Rgba = crate::theme::CONTROL_BORDER;
 const STRIP_FILL: Rgba = Rgba::new(0xFF, 0x4D, 0x4F, 0x3A);
 const STRIP_BORDER: Rgba = Rgba::new(0xF5, 0x4A, 0x4E, 0xDC);
 const CROP_MASK: Rgba = Rgba::new(0x10, 0x14, 0x1E, 0x62);
@@ -1699,7 +1699,7 @@ fn draw_rect_crop_overlay(
     surface.fill_rect(img_vis.x, cy0, cx0 - img_vis.x, cy1 - cy0, CROP_MASK);
     surface.fill_rect(cx1, cy0, img_vis.right() - cx1, cy1 - cy0, CROP_MASK);
 
-    // 选区主题蓝边框 + 8 个拖拽控点
+    // 选区主题色边框 + 8 个拖拽控点
     let thick = (1.6 * scale).round().max(1.0) as i32;
     surface.fill_rect(cx0, cy0, cx1 - cx0, thick, ACCENT);
     surface.fill_rect(cx0, (cy1 - thick).max(cy0), cx1 - cx0, thick, ACCENT);
@@ -1739,7 +1739,7 @@ fn draw_rect_crop_overlay(
         cy0 + 6
     };
     let badge_rc = PhysicalRect::new(bx, by, bw as u32, bh as u32);
-    surface.fill_rounded_rect(badge_rc, 5.0 * scale, Rgba::new(0x1F, 0x23, 0x29, 0xD8));
+    surface.fill_rounded_rect(badge_rc, 5.0 * scale, crate::theme::GLASS_BG);
     texts.push(TextRun {
         x: badge_rc.x,
         y: badge_rc.y,

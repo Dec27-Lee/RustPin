@@ -454,7 +454,10 @@ fn render_hud_onto_bgra(
         canvas.fill_rounded_rect(
             rc,
             radius,
-            Rgba::new(15, 23, 42, (226.0 * fade).round() as u8),
+            Rgba {
+                a: (226.0 * fade).round() as u8,
+                ..crate::theme::FLOATING_BG
+            },
         );
         canvas.stroke_rounded_rect(
             rc,

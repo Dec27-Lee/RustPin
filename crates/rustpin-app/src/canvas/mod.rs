@@ -1729,7 +1729,10 @@ impl AnnotationCanvas {
                 let tr = PhysicalPoint::new(rect.right(), rect.y);
                 let br = PhysicalPoint::new(rect.right(), rect.bottom());
                 let bl = PhysicalPoint::new(rect.x, rect.bottom());
-                let guide = Rgba::new(0x25, 0x89, 0xFF, 0xE6);
+                let guide = Rgba {
+                    a: 0xE6,
+                    ..crate::theme::ACCENT
+                };
                 let p = draw_styled_segment(
                     tl,
                     tr,

@@ -461,8 +461,8 @@ pub(super) fn draw_shortcut_guide_with_layout(
 ) {
     let panel_rect = gl.panel_rect;
     let radius = 12.0 * scale;
-    let card_bg = Rgba::new(0x0E, 0x10, 0x14, 0xE6);
-    let keycap_bg = Rgba::new(0xF6, 0xF7, 0xF9, 0xFF);
+    let card_bg = crate::theme::GLASS_BG;
+    let keycap_bg = crate::theme::PANEL_CANVAS_BG;
 
     surface.draw_soft_shadow(panel_rect, radius, (4.0 * scale).round() as i32);
     surface.fill_rounded_rect(panel_rect, radius, card_bg);
@@ -679,10 +679,13 @@ pub(super) fn draw_pixel_ruler(
     let mw = mb.width as i32;
     let mh = mb.height as i32;
     let strip = (20.0 * scale).round() as i32;
-    let bg = Rgba::new(15, 23, 42, 215);
+    let bg = crate::theme::GLASS_BG;
     let tick_minor = Rgba::new(203, 213, 225, 165);
     let tick_major = Rgba::new(248, 250, 252, 240);
-    let guide_line = Rgba::new(56, 189, 248, 175);
+    let guide_line = Rgba {
+        a: 175,
+        ..crate::theme::ACCENT_ON_DARK
+    };
 
     if let Some(sel) = session.selection.and_then(|s| s.intersect(&mb)) {
         let sx = sel.x - mb.x;
@@ -913,7 +916,10 @@ pub(super) fn draw_size_editor(
                 expand_rect(box_l, 1),
                 input_r + 1.0,
                 2.0,
-                Rgba::new(0x25, 0x89, 0xFF, 0x36),
+                Rgba {
+                    a: 0x36,
+                    ..crate::theme::ACCENT
+                },
             );
             surface.fill_rounded_rect(box_l, input_r, WHITE);
             surface.stroke_rounded_rect(box_l, input_r, 1.5, ACCENT);

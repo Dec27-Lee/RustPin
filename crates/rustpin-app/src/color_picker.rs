@@ -829,7 +829,10 @@ mod tests {
     fn rgb_hsv_roundtrip_accuracy() {
         let samples = [
             Rgba::new(0xD8, 0x4A, 0x2F, 0xFF),
-            Rgba::new(0x25, 0x89, 0xFF, 0xC0),
+            Rgba {
+                a: 0xC0,
+                ..crate::theme::ACCENT
+            },
             Rgba::new(0x68, 0xAD, 0x64, 0x80),
             Rgba::new(0x1F, 0x23, 0x29, 0xFF),
             Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),

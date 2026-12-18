@@ -686,14 +686,31 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                 let is_sel = st.selected_words.get(i).copied().unwrap_or(false);
                 let is_hov = st.hovered_word == Some(i);
                 if is_sel {
-                    surface.fill_rounded_rect(cr, 3.0 * s, Rgba::new(0x25, 0x89, 0xFF, 0x62));
+                    surface.fill_rounded_rect(
+                        cr,
+                        3.0 * s,
+                        Rgba {
+                            a: 0x62,
+                            ..crate::theme::ACCENT
+                        },
+                    );
                 } else if is_hov {
-                    surface.fill_rounded_rect(cr, 3.0 * s, Rgba::new(0x25, 0x89, 0xFF, 0x22));
+                    surface.fill_rounded_rect(
+                        cr,
+                        3.0 * s,
+                        Rgba {
+                            a: 0x22,
+                            ..crate::theme::ACCENT
+                        },
+                    );
                     surface.stroke_rounded_rect(
                         cr,
                         3.0 * s,
                         1.0,
-                        Rgba::new(0x25, 0x89, 0xFF, 0x88),
+                        Rgba {
+                            a: 0x88,
+                            ..crate::theme::ACCENT
+                        },
                     );
                 }
             }

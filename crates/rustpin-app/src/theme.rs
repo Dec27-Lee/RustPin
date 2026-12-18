@@ -1,12 +1,18 @@
 use rustpin_core::Rgba;
 
-/// 全局统一主题色板（主截图工具栏、长截图工具栏、录屏工具栏、放大镜与提示气泡共用）
+/// 全局统一主题色板。按钮与边框的默认值会由设置中心配置覆盖。
 pub const ACCENT: Rgba = Rgba::new(0x25, 0x89, 0xFF, 0xFF);
 pub const ACCENT_SOFT: Rgba = Rgba::new(0x25, 0x89, 0xFF, 0x66);
 pub const CONTRAST_OUTLINE: Rgba = Rgba::new(0x00, 0x00, 0x00, 0x8C);
 pub const WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
 
-pub const GLASS_BG: Rgba = Rgba::new(0x18, 0x1A, 0x20, 0xE8);
+pub const FLOATING_BG: Rgba = Rgba::new(0x18, 0x1A, 0x20, 0xE8);
+pub const FEEDBACK_BG: Rgba = Rgba::new(0x18, 0x1A, 0x20, 0xE8);
+pub const ACCENT_ON_DARK: Rgba = Rgba::new(0x66, 0x9C, 0xFF, 0xFF);
+pub const GLASS_BG: Rgba = Rgba {
+    a: 0xE8,
+    ..FLOATING_BG
+};
 pub const GLASS_BORDER: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0x26);
 pub const GLASS_DIVIDER: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0x16);
 
@@ -141,6 +147,14 @@ pub struct PanelTheme {
     pub dropdown_w: i32,
     pub dropdown_h: i32,
     pub checkbox_sz: i32,
+    /// 主按钮和选中态颜色。
+    pub accent: Rgba,
+    /// 主按钮悬停色。
+    pub accent_hover: Rgba,
+    /// 卡片、弹层和下拉菜单边框色。
+    pub border: Rgba,
+    /// 输入框、次级按钮和复选框边界色。
+    pub control_border: Rgba,
 }
 
 impl PanelTheme {
@@ -159,6 +173,10 @@ impl PanelTheme {
             dropdown_w: (236.0 * s).round() as i32,
             dropdown_h: (36.0 * s).round() as i32,
             checkbox_sz: (18.0 * s).round() as i32,
+            accent: ACCENT,
+            accent_hover: ACCENT_HOVER,
+            border: TOOLBAR_BORDER,
+            control_border: CONTROL_BORDER,
         }
     }
 }
