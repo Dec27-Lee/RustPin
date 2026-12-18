@@ -61,7 +61,7 @@ use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{PANEL_CANVAS_BG, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
-    set_cached_available_update, sync_cached_from_check_result, DownloadProgress,
+    set_cached_available_update, sync_cached_from_check_result, DownloadProgress, ReleaseCheck,
     UpdateCheckResult, UpdateSource, UpdateSourcePref,
 };
 
@@ -81,16 +81,14 @@ const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 const UPDATE_BADGE_RED: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
 
+pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
+    [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
+
 pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 2] =
     [("cnb", "CNB 国内源"), ("github", "GitHub")];
 
 enum UpdateEvent {
-    Checked(UpdateCheckResult),
-    AutoInstalling {
-        latest: String,
-        url: String,
-        source: UpdateSource,
-    },
+    Checked(ReleaseCheck),
     Progress(DownloadProgress),
     Installed(Result<(), String>),
 }
@@ -219,6 +217,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
+    UpdateInterval,
     UpdateSource,
     HistoryLimit,
     SnapMode,
@@ -279,12 +278,12 @@ pub(super) enum ControlId {
     Tab(SettingsTab),
     ResetDefaults,
     CheckAutoStart,
+    CheckStartupNotification,
     CheckAutoSave,
     CheckShowGuide,
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
-    CheckAutoCheckUpdate,
     Dropdown(DropdownId),
     DropdownOption(DropdownId, usize),
     Input(InputId),
@@ -467,6 +466,10 @@ pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str
         let st = guard.as_mut()?;
         st.config.auto_check_update = auto_check_update;
         st.config.ignored_update_version = ignored_version.to_string();
+        st.config.skipped_version = ignored_version.to_string();
+        if !auto_check_update {
+            st.config.update_check_interval = "manual".into();
+        }
         if !st.update_checking && !st.update_installing {
             st.update_available = None;
             st.update_status = None;
@@ -478,6 +481,25 @@ pub fn sync_external_update_prefs(auto_check_update: bool, ignored_version: &str
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
+}
+
+/// 由主线程同步后台检查元数据，避免设置页的旧副本覆盖新时间戳。
+pub fn sync_update_metadata(config: &AppConfig) {
+    SETTINGS_WIN.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            if st.config.update_source == config.update_source {
+                st.config.copy_update_metadata(config);
+            }
+        }
+    });
+}
+
+pub fn update_is_busy() -> bool {
+    SETTINGS_WIN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.update_checking || st.update_installing)
+    })
 }
 
 /// 当前设置中心窗口是否处于打开状态。
@@ -707,7 +729,8 @@ fn sync_cached_update_into_state(st: &mut SettingsState) {
         return;
     }
     if let Some(info) = cached_available_update() {
-        if info.latest == st.config.ignored_update_version {
+        if crate::update_schedule::should_suppress_version(&st.config.skipped_version, &info.latest)
+        {
             st.update_available = None;
             return;
         }
@@ -726,9 +749,7 @@ fn sync_cached_update_into_state(st: &mut SettingsState) {
     }
 }
 
-/// 一键检查并自动热更新：
-/// - 若已缓存与当前所选源匹配的新版本，直接开始下载校验并重启替换；
-/// - 否则先检测最新版本，若发现新版本则在同一后台线程紧接着自动下载并安装，无需二次点击。
+/// “检查更新”只呈现结果；已发现版本时，用户点击“立即更新”才下载安装。
 fn start_check_or_install_update(hwnd: HWND, st: &mut SettingsState) {
     if st.update_checking || st.update_installing {
         return;
@@ -774,29 +795,8 @@ fn start_check_or_install_update(hwnd: HWND, st: &mut SettingsState) {
         let _ = SetTimer(hwnd, TIMER_UPDATE, 150, None);
     }
     std::thread::spawn(move || {
-        let res = check_latest_release(pref);
-        sync_cached_from_check_result(&res);
-        match res {
-            UpdateCheckResult::UpdateAvailable {
-                latest,
-                url,
-                source,
-                ..
-            } => {
-                let _ = tx.send(UpdateEvent::AutoInstalling {
-                    latest: latest.clone(),
-                    url,
-                    source,
-                });
-                let result = download_and_install(&latest, source, &mut |p| {
-                    let _ = tx.send(UpdateEvent::Progress(p));
-                });
-                let _ = tx.send(UpdateEvent::Installed(result));
-            }
-            other => {
-                let _ = tx.send(UpdateEvent::Checked(other));
-            }
-        }
+        let check = check_latest_release(pref);
+        let _ = tx.send(UpdateEvent::Checked(check));
     });
 }
 
@@ -1412,6 +1412,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.config.auto_start = !st.config.auto_start;
                             persist_config(st, "设置已自动保存", true);
                         }
+                        Some((ControlId::CheckStartupNotification, _)) => {
+                            st.open_dropdown = None;
+                            st.config.notify_on_startup = !st.config.notify_on_startup;
+                            persist_config(st, "设置已自动保存", false);
+                        }
                         Some((ControlId::CheckAutoSave, _)) => {
                             st.open_dropdown = None;
                             st.config.auto_save = !st.config.auto_save;
@@ -1436,27 +1441,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.config.ocr_fallback_windows = !st.config.ocr_fallback_windows;
                             persist_config(st, "设置已自动保存", false);
-                        }
-                        Some((ControlId::CheckAutoCheckUpdate, _)) => {
-                            st.open_dropdown = None;
-                            st.config.auto_check_update = !st.config.auto_check_update;
-                            if st.config.auto_check_update {
-                                st.config.ignored_update_version.clear();
-                                persist_config(st, "已开启自动更新提醒", false);
-                            } else {
-                                set_cached_available_update(None);
-                                if !st.update_checking && !st.update_installing {
-                                    st.update_available = None;
-                                    st.update_status = None;
-                                }
-                                crate::toast::close_toast();
-                                persist_config(
-                                    st,
-                                    "已关闭自动更新提醒（仍可随时手动检查更新）",
-                                    false,
-                                );
-                            }
-                            notify_controller_update_state();
                         }
                         Some((ControlId::ToggleAiKeyVisibility, _)) => {
                             st.open_dropdown = None;
@@ -1919,7 +1903,14 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
             if let Some(rx) = &st.update_events {
                 for event in rx.try_iter() {
                     match event {
-                        UpdateEvent::Checked(res) => {
+                        UpdateEvent::Checked(check) => {
+                            st.config.record_update_check(&check, false);
+                            sync_cached_from_check_result(&check.result);
+                            if let Err(error) = st.config.save() {
+                                error!(%error, "failed to save manual update check");
+                            }
+                            (st.active_hotkeys, _) = (st.on_saved)(st.config.clone());
+                            let res = check.result;
                             finished = true;
                             state_changed = true;
                             st.update_checking = false;
@@ -1951,27 +1942,11 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
                                     format!("暂未发布线上 Release（当前 v{current}）"),
                                     None,
                                 ),
+                                UpdateCheckResult::NotModified => {
+                                    (true, "检查完成，更新清单未变化".into(), None)
+                                }
                                 UpdateCheckResult::Failed(err) => (false, format!("✗ {err}"), None),
                             });
-                        }
-                        UpdateEvent::AutoInstalling {
-                            latest,
-                            url,
-                            source,
-                        } => {
-                            state_changed = true;
-                            st.update_checking = false;
-                            st.update_installing = true;
-                            st.download_progress = None;
-                            st.update_available = Some((latest.clone(), source));
-                            st.update_status = Some((
-                                true,
-                                format!(
-                                    "发现新版本 {latest}（{}），正在自动下载更新...",
-                                    source.label()
-                                ),
-                                Some(url),
-                            ));
                         }
                         UpdateEvent::Progress(p) => {
                             st.download_progress = Some(p);
@@ -2099,12 +2074,28 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
                 persist_config(st, "接口协议已保存", false);
             }
         }
+        DropdownId::UpdateInterval => {
+            if let Some(&(key, _)) = UPDATE_INTERVAL_OPTIONS.get(idx) {
+                st.config.update_check_interval = key.into();
+                st.config.auto_check_update = key != "manual";
+                if key == "manual" {
+                    crate::toast::close_toast();
+                }
+                persist_config(st, "检查频率已保存", false);
+                notify_controller_update_state();
+            }
+        }
         DropdownId::UpdateSource => {
             if st.update_checking || st.update_installing {
                 return;
             }
             if let Some(&(key, _)) = UPDATE_SOURCE_OPTIONS.get(idx) {
                 st.config.update_source = key.to_string();
+                st.config.update_etag.clear();
+                st.config.last_check_time = 0;
+                st.config.update_retry_at = 0;
+                st.config.update_failures = 0;
+                set_cached_available_update(None);
                 st.update_available = None;
                 st.update_status = None;
                 persist_config(st, "更新源已保存", false);

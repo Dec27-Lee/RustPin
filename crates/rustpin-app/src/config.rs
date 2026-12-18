@@ -2,7 +2,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustpin_core::{PhysicalRect, Rgba};
@@ -123,6 +123,8 @@ pub struct AppConfig {
     pub ai_ocr_model: String,
     pub ai_ocr_api_key: String,
     pub auto_start: bool,
+    /// 是否在启动进入系统托盘后显示提示通知。
+    pub notify_on_startup: bool,
     /// 设置中心主按钮色，支持 #RRGGBB 或 #RRGGBBAA。
     pub theme_button_color: String,
     /// 主按钮悬停色。
@@ -137,6 +139,17 @@ pub struct AppConfig {
     pub auto_check_update: bool,
     /// 用户选择暂不提醒的版本标签（例如 `v0.4.0`）。
     pub ignored_update_version: String,
+    /// 自动检查频率：`daily` / `weekly` / `manual`。
+    pub update_check_interval: String,
+    /// 最近一次成功检查的 Unix 时间戳（秒）。
+    pub last_check_time: u64,
+    /// 跳过提醒的版本标签。
+    pub skipped_version: String,
+    /// 更新源条件请求缓存标识。
+    pub update_etag: String,
+    /// 下次自动重试时间及连续失败次数。
+    pub update_retry_at: u64,
+    pub update_failures: u8,
     pub show_shortcut_guide: bool,
     pub default_window_snap: bool,
     pub history_limit: usize,
@@ -180,6 +193,7 @@ impl Default for AppConfig {
             ai_ocr_model: String::new(),
             ai_ocr_api_key: String::new(),
             auto_start: false,
+            notify_on_startup: true,
             theme_button_color: "#2589FF".into(),
             theme_button_hover_color: "#1976EB".into(),
             theme_border_color: "#E2E6ED".into(),
@@ -187,6 +201,12 @@ impl Default for AppConfig {
             update_source: "cnb".into(),
             auto_check_update: true,
             ignored_update_version: String::new(),
+            update_check_interval: "daily".into(),
+            last_check_time: 0,
+            skipped_version: String::new(),
+            update_etag: String::new(),
+            update_retry_at: 0,
+            update_failures: 0,
             show_shortcut_guide: true,
             default_window_snap: false,
             history_limit: 50,
@@ -307,10 +327,69 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        // 所有保存都在主线程合并最新配置；锁和同目录原子替换避免半写入文件。
+        static SAVE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, self.to_toml_string())
+        let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(self.to_toml_string().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            let from = windows::core::HSTRING::from(temp.as_os_str());
+            let to = windows::core::HSTRING::from(path.as_os_str());
+            unsafe {
+                MoveFileExW(
+                    &from,
+                    &to,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(std::io::Error::from)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
+    /// 更新结果只在 UI 线程合并，不让网络线程覆盖其他用户设置。
+    pub fn record_update_check(&mut self, check: &crate::updater::ReleaseCheck, automatic: bool) {
+        if let crate::updater::UpdateCheckResult::Failed(error) = &check.result {
+            if automatic {
+                self.update_failures = self.update_failures.saturating_add(1).min(3);
+                self.update_retry_at = crate::update_schedule::unix_now().saturating_add(
+                    crate::update_schedule::retry_delay(
+                        self.update_failures,
+                        &self.update_check_interval,
+                        self.last_check_time,
+                    ),
+                );
+                tracing::warn!(%error, failures = self.update_failures, "automatic update check failed; retry scheduled");
+            }
+        } else {
+            self.last_check_time = crate::update_schedule::unix_now();
+            self.update_retry_at = 0;
+            self.update_failures = 0;
+            if let Some(etag) = &check.etag {
+                self.update_etag.clone_from(etag);
+            }
+        }
+    }
+
+    /// 同步后台检查元数据，不改动设置页正在编辑的用户选项。
+    pub fn copy_update_metadata(&mut self, other: &Self) {
+        self.last_check_time = other.last_check_time;
+        self.update_retry_at = other.update_retry_at;
+        self.update_failures = other.update_failures;
+        self.update_etag.clone_from(&other.update_etag);
     }
 
     /// 记录最近取色值（去重并置顶，最多保留 10 条）。
@@ -476,6 +555,7 @@ impl AppConfig {
             escape_toml(&self.ai_ocr_api_key)
         ));
         out.push_str(&format!("auto_start = {}\n", self.auto_start));
+        out.push_str(&format!("notify_on_startup = {}\n", self.notify_on_startup));
         out.push_str(&format!(
             "theme_button_color = \"{}\"\n",
             escape_toml(&self.theme_button_color)
@@ -497,6 +577,25 @@ impl AppConfig {
             escape_toml(&self.update_source)
         ));
         out.push_str(&format!("auto_check_update = {}\n", self.auto_check_update));
+        out.push_str(&format!(
+            "update_check_interval = \"{}\"\nlast_check_time = {}\nupdate_retry_at = {}\nupdate_failures = {}\n",
+            self.update_check_interval,
+            self.last_check_time,
+            self.update_retry_at,
+            self.update_failures
+        ));
+        if !self.skipped_version.is_empty() {
+            out.push_str(&format!(
+                "skipped_version = \"{}\"\n",
+                escape_toml(&self.skipped_version)
+            ));
+        }
+        if !self.update_etag.is_empty() {
+            out.push_str(&format!(
+                "update_etag = \"{}\"\n",
+                escape_toml(&self.update_etag)
+            ));
+        }
         if !self.ignored_update_version.trim().is_empty() {
             out.push_str(&format!(
                 "ignored_update_version = \"{}\"\n",
@@ -640,6 +739,7 @@ impl AppConfig {
 
     pub fn from_toml_str(src: &str) -> Self {
         let mut cfg = Self::default();
+        let mut has_interval = false;
         for raw in src.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -659,6 +759,11 @@ impl AppConfig {
                 "auto_start" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.auto_start = b;
+                    }
+                }
+                "notify_on_startup" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.notify_on_startup = b;
                     }
                 }
                 "show_shortcut_guide" => {
@@ -765,6 +870,18 @@ impl AppConfig {
                     }
                 }
                 "ignored_update_version" => cfg.ignored_update_version = unescape_toml(val),
+                "update_check_interval" => {
+                    let value = unescape_toml(val);
+                    if matches!(value.as_str(), "daily" | "weekly" | "manual") {
+                        cfg.update_check_interval = value;
+                        has_interval = true;
+                    }
+                }
+                "last_check_time" => cfg.last_check_time = val.parse().unwrap_or(0),
+                "skipped_version" => cfg.skipped_version = unescape_toml(val),
+                "update_etag" => cfg.update_etag = unescape_toml(val),
+                "update_retry_at" => cfg.update_retry_at = val.parse().unwrap_or(0),
+                "update_failures" => cfg.update_failures = val.parse::<u8>().unwrap_or(0).min(3),
                 "ai_ocr_endpoint" => cfg.ai_ocr_endpoint = unescape_toml(val),
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
@@ -944,6 +1061,14 @@ impl AppConfig {
                 _ => {}
             }
         }
+        if !has_interval && !cfg.auto_check_update {
+            cfg.update_check_interval = "manual".into();
+        }
+        if cfg.skipped_version.is_empty() {
+            cfg.skipped_version.clone_from(&cfg.ignored_update_version);
+        }
+        cfg.ignored_update_version.clone_from(&cfg.skipped_version);
+        cfg.auto_check_update = cfg.update_check_interval != "manual";
         cfg.hotkey_capture_extra =
             normalize_extra_capture_hotkeys(&cfg.hotkey_capture, cfg.hotkey_capture_extra);
         cfg
@@ -1405,9 +1530,16 @@ mod tests {
             ai_ocr_model: "gpt-4o-mini".into(),
             ai_ocr_api_key: "sk-test-123".into(),
             auto_start: true,
+            notify_on_startup: false,
             update_source: "github".into(),
             auto_check_update: false,
             ignored_update_version: "v0.4.0".into(),
+            update_check_interval: "manual".into(),
+            last_check_time: 1_700_000_000,
+            skipped_version: "v0.4.0".into(),
+            update_etag: "W/\"release-test\"".into(),
+            update_retry_at: 1_700_003_600,
+            update_failures: 2,
             show_shortcut_guide: false,
             default_window_snap: true,
             history_limit: 80,
@@ -1465,9 +1597,63 @@ mod tests {
         let parsed = AppConfig::from_toml_str(&toml);
         assert_eq!(cfg, parsed);
 
+        let defaults = AppConfig::from_toml_str("");
+        assert!(defaults.notify_on_startup);
+        assert!(!AppConfig::from_toml_str("notify_on_startup = false\n").notify_on_startup);
+
         let redacted = AppConfig::from_toml_str(&cfg.to_toml_string_redacted());
         assert!(redacted.ai_ocr_api_key.is_empty());
         assert_eq!(redacted.ai_ocr_endpoint, cfg.ai_ocr_endpoint);
+    }
+
+    #[test]
+    fn update_settings_migrate_old_configs_and_keep_new_frequency() {
+        let defaults = AppConfig::from_toml_str("");
+        assert!(defaults.auto_check_update);
+        assert_eq!(defaults.update_check_interval, "daily");
+        let old = AppConfig::from_toml_str(
+            "auto_check_update = false\nignored_update_version = \"v1.2.3\"\n",
+        );
+        assert_eq!(old.update_check_interval, "manual");
+        assert_eq!(old.skipped_version, "v1.2.3");
+        let weekly = AppConfig::from_toml_str(
+            "auto_check_update = false\nupdate_check_interval = \"weekly\"\n",
+        );
+        assert!(weekly.auto_check_update);
+        assert_eq!(weekly.update_check_interval, "weekly");
+        assert_eq!(AppConfig::from_toml_str(&weekly.to_toml_string()), weekly);
+    }
+
+    #[test]
+    fn successful_and_failed_checks_update_only_schedule_metadata() {
+        use crate::updater::{ReleaseCheck, UpdateCheckResult};
+        let mut cfg = AppConfig {
+            update_etag: "old".into(),
+            ..AppConfig::default()
+        };
+        let original_theme = cfg.theme_button_color.clone();
+        let failed = ReleaseCheck {
+            result: UpdateCheckResult::Failed("offline".into()),
+            etag: None,
+        };
+        cfg.record_update_check(&failed, true);
+        assert_eq!(cfg.last_check_time, 0);
+        assert_eq!(cfg.update_failures, 1);
+        assert!(cfg.update_retry_at > crate::update_schedule::unix_now());
+        cfg.record_update_check(&failed, false);
+        assert_eq!(cfg.update_failures, 1);
+        cfg.record_update_check(
+            &ReleaseCheck {
+                result: UpdateCheckResult::NotModified,
+                etag: Some("new".into()),
+            },
+            true,
+        );
+        assert!(cfg.last_check_time > 0);
+        assert_eq!(cfg.update_retry_at, 0);
+        assert_eq!(cfg.update_failures, 0);
+        assert_eq!(cfg.update_etag, "new");
+        assert_eq!(cfg.theme_button_color, original_theme);
     }
 
     #[test]

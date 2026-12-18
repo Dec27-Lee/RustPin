@@ -10,7 +10,7 @@
 //! - 配置迁移（独立菜单，仅提供导出配置与导入配置）；
 //! - 关于（查看软件版本、检测更新源、自动/手动检查更新与导出诊断日志）。
 
-use rustpin_core::{PhysicalRect, Rgba};
+use rustpin_core::PhysicalRect;
 use rustpin_ocr::create_engine;
 use rustpin_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
@@ -19,10 +19,11 @@ use crate::config::{AnnotationPrefs, AppConfig};
 use crate::floating_ui::{
     draw_modern_button, draw_modern_input, draw_panel_card, ButtonStyle, ButtonVariant,
 };
+use crate::icons::{draw_app_icon, draw_github_icon};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    DANGER, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_ACTIVE, TOOLBAR_HOVER,
-    TOOLBAR_ICON, TOOLTIP_KEY_BG, WHITE,
+    DANGER, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_HOVER, TOOLBAR_ICON,
+    TOOLTIP_KEY_BG, WHITE,
 };
 use crate::updater::CURRENT_VERSION;
 
@@ -31,8 +32,8 @@ use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
     AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
-    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_SOURCE_OPTIONS,
-    WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
+    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 供分页绘制只读访问的运行时状态视图（解耦对 `SettingsState` 内部可变字段的借用冲突）。
@@ -74,7 +75,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> 
     let cfg = view.config;
     let path_h = ctx.path_row_height();
 
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 2 + path_h;
+    let card_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
@@ -88,6 +89,16 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> 
         true,
         cfg.auto_start,
         ControlId::CheckAutoStart,
+        true,
+    );
+    ry += pt.row_h;
+
+    ctx.checkbox_row(
+        ry,
+        "启动时显示通知",
+        true,
+        cfg.notify_on_startup,
+        ControlId::CheckStartupNotification,
         true,
     );
     ry += pt.row_h;
@@ -1348,73 +1359,45 @@ fn render_config_migration_tab(ctx: &mut PageCtx<'_, '_>, cy: i32) -> i32 {
 fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
     let pt = ctx.pt;
     let s = ctx.scale();
-    let hero_h = (360.0 * s).round() as i32;
-    let card_x = ctx.content_x + (16.0 * s).round() as i32;
-    let card_w = (ctx.content_w - (32.0 * s).round() as i32).max(300);
+    let card_x = ctx.content_x + (8.0 * s).round() as i32;
+    let card_w = (ctx.content_w - (16.0 * s).round() as i32).max(1);
+    let inner_x = card_x + (24.0 * s).round() as i32;
+    let inner_w = (card_w - (48.0 * s).round() as i32).max(1);
+    let button_gap = (10.0 * s).round() as i32;
+    let button_w = ((inner_w - button_gap * 2) / 3).max(1);
+    let compact_buttons = button_w < (88.0 * s).round() as i32;
+    let footer_w = inner_w;
+    let compact_footer = footer_w < (330.0 * s).round() as i32;
+    let compact_links = footer_w < (390.0 * s).round() as i32;
+    let hero_h = (410.0 * s).round() as i32
+        + if compact_buttons {
+            (58.0 * s).round() as i32
+        } else {
+            0
+        }
+        + if compact_footer {
+            (24.0 * s).round() as i32
+        } else {
+            0
+        }
+        + if compact_links {
+            (24.0 * s).round() as i32
+        } else {
+            0
+        };
     let card = PhysicalRect::new(card_x, cy, card_w as u32, hero_h as u32);
     draw_panel_card(ctx.surface, card, pt);
 
-    let art_y = cy + (18.0 * s).round() as i32;
-    let art_w = card_w - (32.0 * s).round() as i32;
-    let art_h = (82.0 * s).round() as i32;
-    let art = PhysicalRect::new(card_x + 16, art_y, art_w as u32, art_h as u32);
-    ctx.surface.fill_rounded_rect(art, 12.0 * s, TOOLBAR_ACTIVE);
-    for (index, (offset, size, color)) in [
-        (
-            0.10,
-            0.62,
-            Rgba {
-                a: 0x66,
-                ..pt.accent
-            },
+    let app_icon_size = (64.0 * s).round().max(1.0) as u32;
+    draw_app_icon(
+        ctx.surface,
+        PhysicalRect::new(
+            card_x + (card_w - app_icon_size as i32) / 2,
+            cy + (24.0 * s).round() as i32,
+            app_icon_size,
+            app_icon_size,
         ),
-        (0.37, 0.50, pt.accent),
-        (0.70, 0.42, SUCCESS_SOFT),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let block_w = (art_w as f32 * size) as i32;
-        let x = art.x + (art_w as f32 * offset) as i32;
-        let y = art.y - (8.0 * s).round() as i32 + index as i32 * (7.0 * s).round() as i32;
-        let h = (art_h as f32 * (0.86 - index as f32 * 0.10)) as i32;
-        ctx.surface.fill_rounded_rect(
-            PhysicalRect::new(x, y, block_w.max(1) as u32, h.max(1) as u32),
-            14.0 * s,
-            color,
-        );
-    }
-    let preview_w = (art_w as f32 * 0.62) as i32;
-    let preview_h = (art_h as f32 * 0.72) as i32;
-    let preview = PhysicalRect::new(
-        art.x + art_w / 2 - preview_w / 2,
-        art.y + (art_h - preview_h) / 2 + (8.0 * s).round() as i32,
-        preview_w.max(1) as u32,
-        preview_h.max(1) as u32,
     );
-    ctx.surface.fill_rounded_rect(preview, 8.0 * s, WHITE);
-    ctx.surface
-        .stroke_rounded_rect(preview, 8.0 * s, 1.0, pt.border);
-    for row in 0..3 {
-        let y = preview.y + (17.0 * s).round() as i32 + row * (13.0 * s).round() as i32;
-        let x1 = preview.x + (16.0 * s).round() as i32;
-        let x2 = preview.right() - (18.0 * s).round() as i32 - row * (9.0 * s).round() as i32;
-        ctx.surface.draw_line_aa(
-            x1 as f32,
-            y as f32,
-            x2.max(x1) as f32,
-            y as f32,
-            s,
-            if row == 0 {
-                Rgba {
-                    a: 0x66,
-                    ..pt.accent
-                }
-            } else {
-                pt.border
-            },
-        );
-    }
 
     let title_y = cy + (122.0 * s).round() as i32;
     ctx.texts.push(TextRun {
@@ -1495,11 +1478,8 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     }
 
     // 三个横向主操作：检查更新保持唯一的主按钮，其余入口使用清晰的白底描边按钮。
-    let button_gap = (10.0 * s).round() as i32;
-    let button_w = ((card_w - (48.0 * s).round() as i32 - button_gap * 2) / 3).max(88);
     let button_h = (40.0 * s).round() as i32;
     let button_y = cy + (270.0 * s).round() as i32;
-    let button_x = card_x + (card_w - button_w * 3 - button_gap * 2) / 2;
     let update_label = if view.update_installing {
         "正在更新..."
     } else if view.update_checking {
@@ -1531,12 +1511,26 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         ),
     ];
     for (index, (label, variant, disabled, id)) in actions.into_iter().enumerate() {
-        let rect = PhysicalRect::new(
-            button_x + index as i32 * (button_w + button_gap),
-            button_y,
-            button_w as u32,
-            button_h as u32,
-        );
+        let rect = if compact_buttons {
+            let secondary_w = ((inner_w - button_gap) / 2).max(1);
+            if index == 0 {
+                PhysicalRect::new(inner_x, button_y, inner_w as u32, button_h as u32)
+            } else {
+                PhysicalRect::new(
+                    inner_x + (index - 1) as i32 * (secondary_w + button_gap),
+                    button_y + button_h + button_gap,
+                    secondary_w as u32,
+                    button_h as u32,
+                )
+            }
+        } else {
+            PhysicalRect::new(
+                inner_x + index as i32 * (button_w + button_gap),
+                button_y,
+                button_w as u32,
+                button_h as u32,
+            )
+        };
         draw_modern_button(
             ctx.surface,
             rect,
@@ -1549,15 +1543,45 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             pt,
             ctx.texts,
         );
+        if id == ControlId::OpenRepository {
+            if let Some(label_run) = ctx.texts.last_mut() {
+                let icon_size = (17.0 * s).round() as i32;
+                let gap = measure_text_width(" ", label_run.style, s).round() as i32;
+                let text_w = measure_text_width(label, label_run.style, s).ceil() as i32;
+                let group_w = icon_size + gap + text_w;
+                label_run.x = rect.x + (rect.width as i32 - group_w) / 2 + icon_size + gap;
+                label_run.width = text_w;
+            }
+            let text_run = ctx.texts.last().expect("button text");
+            let icon_cx = text_run.x as f32
+                - measure_text_width(" ", text_run.style, s).round()
+                - (17.0 * s).round() * 0.5;
+            draw_github_icon(
+                ctx.surface,
+                icon_cx,
+                rect.y as f32 + rect.height as f32 * 0.5,
+                (17.0 * s).round(),
+                if ctx.hovered == Some(id) {
+                    pt.accent
+                } else {
+                    TOOLBAR_ICON
+                },
+            );
+        }
         if !disabled {
             ctx.hits.push(HitItem { id, rect });
         }
     }
 
     // 底部由状态、更新源与配置动作组成，保留功能但降低视觉权重。
-    let footer_y = cy + (325.0 * s).round() as i32;
+    let footer_y = cy
+        + if compact_buttons {
+            (270.0 * s).round() as i32 + button_h * 2 + button_gap + (12.0 * s).round() as i32
+        } else {
+            (325.0 * s).round() as i32
+        };
     let footer_x = card_x + (24.0 * s).round() as i32;
-    let footer_w = card_w - (48.0 * s).round() as i32;
+    let footer_w = inner_w;
     ctx.surface
         .fill_rect(footer_x, footer_y, footer_w, 1, PANEL_DIVIDER);
     let status = if let Some((ok, msg, _)) = view.update_status {
@@ -1572,7 +1596,11 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     ctx.texts.push(TextRun {
         x: footer_x,
         y: footer_y + (9.0 * s).round() as i32,
-        width: (footer_w * 55 / 100).max(120),
+        width: if compact_footer {
+            footer_w
+        } else {
+            (footer_w * 55 / 100).max(120)
+        },
         height: (24.0 * s).round() as i32,
         text: status.0,
         style: TextStyle::UiCaption,
@@ -1584,11 +1612,15 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         .find(|(key, _)| *key == view.config.update_source)
         .map(|(_, label)| *label)
         .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
-    let dropdown_w = (104.0 * s).round() as i32;
+    let dropdown_w = if compact_footer {
+        ((footer_w - (8.0 * s).round() as i32) / 2).max(1)
+    } else {
+        (104.0 * s).round() as i32
+    };
     let dropdown_h = (30.0 * s).round() as i32;
     let dropdown = PhysicalRect::new(
         footer_x + footer_w - dropdown_w,
-        footer_y + (6.0 * s).round() as i32,
+        footer_y + (if compact_footer { 31.0 } else { 6.0 } * s).round() as i32,
         dropdown_w as u32,
         dropdown_h as u32,
     );
@@ -1610,38 +1642,40 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             rect: dropdown,
         });
     }
-    let auto_w = (92.0 * s).round() as i32;
+    let auto_w = if compact_footer {
+        dropdown_w
+    } else {
+        (92.0 * s).round() as i32
+    };
     let auto_rect = PhysicalRect::new(
-        dropdown.x - auto_w - (8.0 * s).round() as i32,
+        if compact_footer {
+            footer_x
+        } else {
+            dropdown.x - auto_w - (8.0 * s).round() as i32
+        },
         dropdown.y,
         auto_w as u32,
         dropdown_h as u32,
     );
-    ctx.surface
-        .fill_rounded_rect(auto_rect, pt.ctrl_radius, WHITE);
-    ctx.surface
-        .stroke_rounded_rect(auto_rect, pt.ctrl_radius, 1.0, pt.border);
-    ctx.texts.push(TextRun {
-        x: auto_rect.x,
-        y: auto_rect.y,
-        width: auto_rect.width as i32,
-        height: auto_rect.height as i32,
-        text: if view.config.auto_check_update {
-            "自动检查 开"
-        } else {
-            "自动检查 关"
-        }
-        .into(),
-        style: TextStyle::UiCaption,
-        align: TextAlign::Center,
-        color: if view.config.auto_check_update {
-            pt.accent
-        } else {
-            TEXT_HINT
+    let interval_label = UPDATE_INTERVAL_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == view.config.update_check_interval)
+        .map(|(_, label)| *label)
+        .unwrap_or("每天");
+    draw_modern_button(
+        ctx.surface,
+        auto_rect,
+        &format!("{interval_label} ▾"),
+        ButtonStyle {
+            variant: ButtonVariant::Secondary,
+            hovered: ctx.hovered == Some(ControlId::Dropdown(DropdownId::UpdateInterval)),
+            disabled: false,
         },
-    });
+        pt,
+        ctx.texts,
+    );
     ctx.hits.push(HitItem {
-        id: ControlId::CheckAutoCheckUpdate,
+        id: ControlId::Dropdown(DropdownId::UpdateInterval),
         rect: auto_rect,
     });
     if view.update_installing {
@@ -1678,31 +1712,53 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     }
 
     let links = [
-        ("导入配置", 82, ControlId::ImportConfig),
-        ("导出配置", 82, ControlId::ExportConfig),
         ("打开目录", 88, ControlId::OpenConfigDir),
         ("导出日志", 88, ControlId::ExportLog),
     ];
-    let link_y = footer_y + (45.0 * s).round() as i32;
+    let link_y = footer_y + (if compact_footer { 69.0 } else { 45.0 } * s).round() as i32;
     let mut link_x = footer_x;
-    for (label, width, id) in links {
-        let w = (width as f32 * s).round() as i32;
-        let rect = PhysicalRect::new(link_x, link_y, w as u32, (24.0 * s).round() as u32);
+    for (index, (label, width, id)) in links.into_iter().enumerate() {
+        let w = if compact_links {
+            ((footer_w - (10.0 * s).round() as i32) / 2).max(1)
+        } else {
+            (width as f32 * s).round() as i32
+        };
+        let link_rect = if compact_links {
+            let row = index as i32 / 2;
+            let col = index as i32 % 2;
+            PhysicalRect::new(
+                footer_x + col * (w + (10.0 * s).round() as i32),
+                link_y + row * (24.0 * s).round() as i32,
+                w as u32,
+                (24.0 * s).round() as u32,
+            )
+        } else {
+            PhysicalRect::new(link_x, link_y, w as u32, (24.0 * s).round() as u32)
+        };
         ctx.texts.push(TextRun {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width as i32,
-            height: rect.height as i32,
+            x: link_rect.x,
+            y: link_rect.y,
+            width: link_rect.width as i32,
+            height: link_rect.height as i32,
             text: label.into(),
             style: TextStyle::UiCaption,
             align: TextAlign::Left,
             color: TEXT_HINT,
         });
-        ctx.hits.push(HitItem { id, rect });
+        ctx.hits.push(HitItem {
+            id,
+            rect: link_rect,
+        });
         link_x += w + (10.0 * s).round() as i32;
     }
 
-    let footer_bottom = footer_y + (74.0 * s).round() as i32;
+    let footer_bottom = footer_y
+        + (if compact_footer { 98.0 } else { 74.0 } * s).round() as i32
+        + if compact_links {
+            (24.0 * s).round() as i32
+        } else {
+            0
+        };
     if footer_bottom > card.bottom() {
         return footer_bottom + (10.0 * s).round() as i32;
     }

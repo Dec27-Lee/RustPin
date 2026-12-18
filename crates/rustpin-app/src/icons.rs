@@ -1,3 +1,5 @@
+mod svg;
+
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::io::Cursor;
@@ -1303,8 +1305,7 @@ pub(crate) fn draw_minimize_icon(
     });
 }
 
-/// 在指定矩形内绘制内嵌的 RustPin 应用图标（`assets/icon.png`），
-/// 内部按目标尺寸缓存预乘 Alpha 盒滤波下采样结果，避免高频重绘时重复解码与全量缩放。
+/// 优先按目标尺寸渲染内嵌 SVG，系统不支持时回退 PNG；缓存像素避免反复初始化渲染器。
 pub(crate) fn draw_app_icon(surface: &mut Surface<'_>, rect: PhysicalRect) {
     let dw = rect.width as i32;
     let dh = rect.height as i32;
@@ -1324,7 +1325,12 @@ pub(crate) fn draw_app_icon(surface: &mut Surface<'_>, rect: PhysicalRect) {
         {
             pos
         } else {
-            let Some(scaled) = decode_and_scale_app_icon(rect.width, rect.height) else {
+            let Some(scaled) = svg::rasterize(
+                include_bytes!("../../../assets/icon.svg"),
+                rect.width,
+                rect.height,
+            )
+            .or_else(|| decode_and_scale_app_icon(rect.width, rect.height)) else {
                 return;
             };
             if list.len() >= 4 {
@@ -1463,6 +1469,370 @@ pub(crate) fn draw_external_link_icon(
     });
 }
 
+/// 绘制随应用打包的官方 Primer Octicons GitHub 标记。
+pub(crate) fn draw_github_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let size = box_px.round().max(1.0) as i32;
+    let left = (cx - size as f32 * 0.5).round() as i32;
+    let top = (cy - size as f32 * 0.5).round() as i32;
+    const ICON_SVG: &str = include_str!("../../../assets/github-mark.svg");
+
+    thread_local! {
+        static GITHUB_ICON_MASK: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    GITHUB_ICON_MASK.with(|cache| {
+        if cache.borrow().is_none() {
+            if let Some(mask) = rasterize_github_svg(ICON_SVG) {
+                *cache.borrow_mut() = Some(mask);
+            }
+        }
+
+        let cached_mask = cache.borrow();
+        let Some(mask) = cached_mask.as_ref() else {
+            return;
+        };
+        for y in 0..size {
+            for x in 0..size {
+                let sx = (((x as f32 + 0.5) / size as f32) * 64.0 - 0.5).clamp(0.0, 63.0);
+                let sy = (((y as f32 + 0.5) / size as f32) * 64.0 - 0.5).clamp(0.0, 63.0);
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = (x0 + 1).min(63);
+                let y1 = (y0 + 1).min(63);
+                let tx = sx - x0 as f32;
+                let ty = sy - y0 as f32;
+                let a00 = mask[y0 * 64 + x0] as f32;
+                let a10 = mask[y0 * 64 + x1] as f32;
+                let a01 = mask[y1 * 64 + x0] as f32;
+                let a11 = mask[y1 * 64 + x1] as f32;
+                let alpha = ((a00 * (1.0 - tx) + a10 * tx) * (1.0 - ty)
+                    + (a01 * (1.0 - tx) + a11 * tx) * ty)
+                    .round() as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let tinted = Rgba::new(
+                    color.r,
+                    color.g,
+                    color.b,
+                    ((color.a as u16 * alpha as u16) / 255) as u8,
+                );
+                surface.blend_pixel(left + x, top + y, tinted, 1.0);
+            }
+        }
+    });
+}
+
+/// 读取并栅格化项目内官方 GitHub SVG 的单条 cubic Bézier 填充路径。
+fn rasterize_github_svg(svg: &str) -> Option<Vec<u8>> {
+    const SIZE: usize = 64;
+    const SAMPLES: usize = 4;
+    let path_start = svg.find("<path")?;
+    let data_start = svg[path_start..].find("d=\"")? + path_start + 3;
+    let data_end = svg[data_start..].find('"')? + data_start;
+    let outline = parse_simple_svg_path(&svg[data_start..data_end])?;
+    if outline.len() < 3 {
+        return None;
+    }
+
+    let mut mask = vec![0u8; SIZE * SIZE];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut covered = 0u16;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * 16.0 / SIZE as f32;
+                    let py = (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * 16.0 / SIZE as f32;
+                    if point_in_svg_outline(px, py, &outline) {
+                        covered += 1;
+                    }
+                }
+            }
+            mask[y * SIZE + x] = (covered * 255 / (SAMPLES * SAMPLES) as u16) as u8;
+        }
+    }
+    Some(mask)
+}
+
+/// 解析 Octicons 图标使用的 M/m、C/c、Z/z 路径命令并离散化曲线。
+fn parse_simple_svg_path(data: &str) -> Option<Vec<(f32, f32)>> {
+    let bytes = data.as_bytes();
+    let mut index = 0;
+    let mut command = b' ';
+    let mut current = (0.0, 0.0);
+    let mut start = (0.0, 0.0);
+    let mut points = Vec::new();
+
+    while skip_svg_separators(bytes, &mut index) {
+        if bytes[index].is_ascii_alphabetic() {
+            command = bytes[index];
+            index += 1;
+        }
+        match command {
+            b'M' | b'm' => {
+                let relative = command == b'm';
+                let x = read_svg_number(bytes, &mut index)?;
+                let y = read_svg_number(bytes, &mut index)?;
+                current = if relative {
+                    (current.0 + x, current.1 + y)
+                } else {
+                    (x, y)
+                };
+                start = current;
+                points.push(current);
+                command = if relative { b'l' } else { b'L' };
+                while has_svg_number(bytes, &mut index) {
+                    let x = read_svg_number(bytes, &mut index)?;
+                    let y = read_svg_number(bytes, &mut index)?;
+                    current = if command == b'l' {
+                        (current.0 + x, current.1 + y)
+                    } else {
+                        (x, y)
+                    };
+                    points.push(current);
+                }
+            }
+            b'C' | b'c' => {
+                let relative = command == b'c';
+                while has_svg_number(bytes, &mut index) {
+                    let mut values = [0.0f32; 6];
+                    for value in &mut values {
+                        *value = read_svg_number(bytes, &mut index)?;
+                    }
+                    let base = current;
+                    let (c1, c2, end) = if relative {
+                        (
+                            (base.0 + values[0], base.1 + values[1]),
+                            (base.0 + values[2], base.1 + values[3]),
+                            (base.0 + values[4], base.1 + values[5]),
+                        )
+                    } else {
+                        (
+                            (values[0], values[1]),
+                            (values[2], values[3]),
+                            (values[4], values[5]),
+                        )
+                    };
+                    for step in 1..=12 {
+                        let t = step as f32 / 12.0;
+                        let u = 1.0 - t;
+                        points.push((
+                            u.powi(3) * base.0
+                                + 3.0 * u.powi(2) * t * c1.0
+                                + 3.0 * u * t.powi(2) * c2.0
+                                + t.powi(3) * end.0,
+                            u.powi(3) * base.1
+                                + 3.0 * u.powi(2) * t * c1.1
+                                + 3.0 * u * t.powi(2) * c2.1
+                                + t.powi(3) * end.1,
+                        ));
+                    }
+                    current = end;
+                }
+            }
+            b'S' | b's' => {
+                let relative = command == b's';
+                while has_svg_number(bytes, &mut index) {
+                    let mut values = [0.0f32; 4];
+                    for value in &mut values {
+                        *value = read_svg_number(bytes, &mut index)?;
+                    }
+                    let base = current;
+                    let (c2, end) = if relative {
+                        (
+                            (base.0 + values[0], base.1 + values[1]),
+                            (base.0 + values[2], base.1 + values[3]),
+                        )
+                    } else {
+                        ((values[0], values[1]), (values[2], values[3]))
+                    };
+                    for step in 1..=12 {
+                        let t = step as f32 / 12.0;
+                        let u = 1.0 - t;
+                        points.push((
+                            (u.powi(3) + 3.0 * u * u * t) * base.0
+                                + 3.0 * u * t * t * c2.0
+                                + t.powi(3) * end.0,
+                            (u.powi(3) + 3.0 * u * u * t) * base.1
+                                + 3.0 * u * t * t * c2.1
+                                + t.powi(3) * end.1,
+                        ));
+                    }
+                    current = end;
+                }
+            }
+            b'V' | b'v' => {
+                let relative = command == b'v';
+                while has_svg_number(bytes, &mut index) {
+                    let y = read_svg_number(bytes, &mut index)?;
+                    current.1 = if relative { current.1 + y } else { y };
+                    points.push(current);
+                }
+            }
+            b'H' | b'h' => {
+                let relative = command == b'h';
+                while has_svg_number(bytes, &mut index) {
+                    let x = read_svg_number(bytes, &mut index)?;
+                    current.0 = if relative { current.0 + x } else { x };
+                    points.push(current);
+                }
+            }
+            b'A' | b'a' => {
+                let relative = command == b'a';
+                while has_svg_number(bytes, &mut index) {
+                    let rx = read_svg_number(bytes, &mut index)?.abs();
+                    let ry = read_svg_number(bytes, &mut index)?.abs();
+                    let rotation = read_svg_number(bytes, &mut index)?.to_radians();
+                    let large_arc = read_svg_number(bytes, &mut index)? != 0.0;
+                    let sweep = read_svg_number(bytes, &mut index)? != 0.0;
+                    let x = read_svg_number(bytes, &mut index)?;
+                    let y = read_svg_number(bytes, &mut index)?;
+                    let end = if relative {
+                        (current.0 + x, current.1 + y)
+                    } else {
+                        (x, y)
+                    };
+                    append_svg_arc(
+                        &mut points,
+                        current,
+                        end,
+                        rx,
+                        ry,
+                        rotation,
+                        large_arc,
+                        sweep,
+                    );
+                    current = end;
+                }
+            }
+            b'Z' | b'z' => {
+                points.push(start);
+                current = start;
+            }
+            _ => panic!("unsupported SVG path command {:?}", command as char),
+        }
+    }
+    Some(points)
+}
+
+/// 将 SVG 椭圆弧转为折线，供轻量填充光栅器使用。
+#[allow(clippy::too_many_arguments)]
+fn append_svg_arc(
+    points: &mut Vec<(f32, f32)>,
+    start: (f32, f32),
+    end: (f32, f32),
+    mut rx: f32,
+    mut ry: f32,
+    rotation: f32,
+    large_arc: bool,
+    sweep: bool,
+) {
+    if start == end {
+        return;
+    }
+    if rx == 0.0 || ry == 0.0 {
+        points.push(end);
+        return;
+    }
+    let (sin_phi, cos_phi) = rotation.sin_cos();
+    let dx = (start.0 - end.0) * 0.5;
+    let dy = (start.1 - end.1) * 0.5;
+    let xp = cos_phi * dx + sin_phi * dy;
+    let yp = -sin_phi * dx + cos_phi * dy;
+    let scale = (xp * xp / (rx * rx) + yp * yp / (ry * ry)).sqrt();
+    if scale > 1.0 {
+        rx *= scale;
+        ry *= scale;
+    }
+    let numerator = (rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp).max(0.0);
+    let denominator = (rx * rx * yp * yp + ry * ry * xp * xp).max(1e-8);
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let factor = sign * (numerator / denominator).sqrt();
+    let cxp = factor * rx * yp / ry;
+    let cyp = factor * -ry * xp / rx;
+    let cx = cos_phi * cxp - sin_phi * cyp + (start.0 + end.0) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (start.1 + end.1) * 0.5;
+    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    let ux = (xp - cxp) / rx;
+    let uy = (yp - cyp) / ry;
+    let vx = (-xp - cxp) / rx;
+    let vy = (-yp - cyp) / ry;
+    let theta = angle(1.0, 0.0, ux, uy);
+    let mut delta = angle(ux, uy, vx, vy);
+    if !sweep && delta > 0.0 {
+        delta -= 2.0 * PI;
+    }
+    if sweep && delta < 0.0 {
+        delta += 2.0 * PI;
+    }
+    let steps = (delta.abs() * rx.max(ry) / 0.35).ceil().clamp(4.0, 48.0) as usize;
+    for step in 1..=steps {
+        let a = theta + delta * step as f32 / steps as f32;
+        points.push((
+            cx + cos_phi * rx * a.cos() - sin_phi * ry * a.sin(),
+            cy + sin_phi * rx * a.cos() + cos_phi * ry * a.sin(),
+        ));
+    }
+}
+
+fn skip_svg_separators(bytes: &[u8], index: &mut usize) -> bool {
+    while *index < bytes.len() && (bytes[*index].is_ascii_whitespace() || bytes[*index] == b',') {
+        *index += 1;
+    }
+    *index < bytes.len()
+}
+
+fn has_svg_number(bytes: &[u8], index: &mut usize) -> bool {
+    if !skip_svg_separators(bytes, index) {
+        return false;
+    }
+    !bytes[*index].is_ascii_alphabetic()
+}
+
+fn read_svg_number(bytes: &[u8], index: &mut usize) -> Option<f32> {
+    if !skip_svg_separators(bytes, index) {
+        return None;
+    }
+    let start = *index;
+    if matches!(bytes[*index], b'+' | b'-') {
+        *index += 1;
+    }
+    let mut has_decimal = false;
+    while *index < bytes.len() {
+        let byte = bytes[*index];
+        if byte.is_ascii_digit() {
+            *index += 1;
+        } else if byte == b'.' && !has_decimal {
+            has_decimal = true;
+            *index += 1;
+        } else {
+            break;
+        }
+    }
+    std::str::from_utf8(&bytes[start..*index])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn point_in_svg_outline(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    for index in 0..points.len() {
+        let (x1, y1) = points[index];
+        let (x2, y2) = points[(index + 1) % points.len()];
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// 实心抗锯齿三角形（供二级样式条实心箭头/锥形箭头预览使用）。
 pub(crate) fn fill_triangle_aa(
     surface: &mut Surface<'_>,
@@ -1554,6 +1924,38 @@ mod tests {
         let idx = (26 * 48 + 26) * 4;
         assert_eq!(
             [buf[idx + 2], buf[idx + 1], buf[idx]],
+            [TOOLBAR_HOVER.r, TOOLBAR_HOVER.g, TOOLBAR_HOVER.b]
+        );
+    }
+
+    #[test]
+    fn official_github_svg_renders_with_transparency() {
+        let svg = include_str!("../../../assets/github-mark.svg");
+        let path_start = svg.find("<path").unwrap();
+        let data_start = svg[path_start..].find("d=\"").unwrap() + path_start + 3;
+        let data_end = svg[data_start..].find('"').unwrap() + data_start;
+        assert!(parse_simple_svg_path(&svg[data_start..data_end]).is_some());
+        let mut buf = vec![0u8; 48 * 48 * 4];
+        let mut surface = Surface::new(48, 48, &mut buf);
+        surface.fill_rect(0, 0, 48, 48, TOOLBAR_HOVER);
+        draw_github_icon(&mut surface, 24.0, 24.0, 20.0, TOOLBAR_ICON);
+
+        let changed = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                px[0] != TOOLBAR_HOVER.b || px[1] != TOOLBAR_HOVER.g || px[2] != TOOLBAR_HOVER.r
+            })
+            .count();
+        assert!(
+            changed > 30,
+            "official GitHub icon rendered too few pixels: {changed}"
+        );
+
+        let center = (24 * 48 + 24) * 4;
+        assert_eq!(
+            [buf[center + 2], buf[center + 1], buf[center]],
             [TOOLBAR_HOVER.r, TOOLBAR_HOVER.g, TOOLBAR_HOVER.b]
         );
     }

@@ -2457,7 +2457,7 @@ mod tests {
             }
         }
         assert!(
-            orange_pixels >= 20,
+            orange_pixels >= 12,
             "expected RustPin orange brand pixels in titlebar icon, got {orange_pixels}"
         );
         assert_eq!(

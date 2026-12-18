@@ -25,6 +25,7 @@ mod text;
 mod theme;
 mod toast;
 mod translate_ui;
+mod update_schedule;
 mod updater;
 
 use std::cell::RefCell;
@@ -51,14 +52,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
     SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const TIMER_IDLE_MAINTENANCE: usize = 0x4101;
 const IDLE_MAINTENANCE_MS: u32 = 60_000;
 const TIMER_BG_UPDATE_CHECK: usize = 0x4102;
 const TIMER_DELAYED_CAPTURE: usize = 0x4103;
-const BG_UPDATE_CHECK_DELAY_MS: u32 = 6_000;
+const BG_UPDATE_CHECK_INTERVAL_MS: u32 = 60 * 60 * 1000;
 const WM_BG_UPDATE_DONE: u32 = WM_USER + 140;
 const WM_OPEN_UPDATE_SETTINGS: u32 = WM_USER + 141;
 
@@ -83,6 +85,42 @@ struct AppController {
     editing_pin: Option<HWND>,
     config: AppConfig,
     history: HistoryStore,
+    update_in_flight: bool,
+    update_notified_version: String,
+}
+
+fn update_interaction_active(c: &AppController) -> bool {
+    c.overlay.is_some()
+        || c.editing_pin.is_some()
+        || c.delayed_capture_at.is_some()
+        || record_ui::is_active()
+        || image_editor::active_count() > 0
+        || settings_ui::is_open()
+}
+
+fn maybe_notify_cached_update(hwnd: HWND, controller: &RefCell<AppController>) {
+    let mut c = controller.borrow_mut();
+    if update_interaction_active(&c) || !c.config.auto_check_update {
+        return;
+    }
+    let Some(info) = updater::cached_available_update() else {
+        return;
+    };
+    if update_schedule::should_suppress_version(&c.config.skipped_version, &info.latest)
+        || c.update_notified_version == info.latest
+    {
+        return;
+    }
+    c.update_notified_version.clone_from(&info.latest);
+    toast::show_action_toast(
+        format!("RustPin 有新版本 {}", info.latest),
+        format!(
+            "来自 {} · 点击前往设置，右键托盘可关闭提醒",
+            info.source.label()
+        ),
+        hwnd,
+        WM_OPEN_UPDATE_SETTINGS,
+    );
 }
 
 fn register_extra_capture_hotkeys(
@@ -161,7 +199,7 @@ impl AppController {
             return None;
         }
         let info = updater::cached_available_update()?;
-        if info.latest == self.config.ignored_update_version {
+        if update_schedule::should_suppress_version(&self.config.skipped_version, &info.latest) {
             return None;
         }
         Some(info.latest)
@@ -253,7 +291,8 @@ impl AppController {
             || self.config.hotkey_delayed_capture != next.hotkey_delayed_capture
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
-        let auto_check_changed = self.config.auto_check_update != next.auto_check_update;
+        let auto_check_changed = self.config.update_check_interval != next.update_check_interval;
+        let update_source_changed = self.config.update_source != next.update_source;
         let expected_history_dir = AppConfig::app_data_dir().join("history");
         if self.history.root() != expected_history_dir {
             self.history = HistoryStore::open(expected_history_dir);
@@ -265,11 +304,20 @@ impl AppController {
             next.pin_default_topmost,
         );
         self.config = next;
+        if update_source_changed {
+            self.config.update_etag.clear();
+            updater::set_cached_available_update(None);
+        }
         if !self.config.auto_check_update {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_BG_UPDATE_CHECK);
             }
             updater::set_cached_available_update(None);
+        } else if auto_check_changed || update_source_changed {
+            let delay = 60_000 + (update_schedule::unix_now() % 60_001) as u32;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_BG_UPDATE_CHECK, delay, None);
+            }
         }
         let warning = if hotkeys_changed {
             self.rebind_hotkeys()
@@ -713,6 +761,8 @@ fn run_app() -> Result<(), PlatformError> {
         editing_pin: None,
         config,
         history: HistoryStore::open_default(),
+        update_in_flight: false,
+        update_notified_version: String::new(),
     }));
     pin::set_controller_hwnd(hwnd);
     record_ui::set_controller_hwnd(hwnd);
@@ -722,15 +772,19 @@ fn run_app() -> Result<(), PlatformError> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, controller_ptr as isize);
         SetTimer(hwnd, TIMER_IDLE_MAINTENANCE, IDLE_MAINTENANCE_MS, None);
         if auto_check_update {
-            SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, BG_UPDATE_CHECK_DELAY_MS, None);
+            let delay = 60_000 + (update_schedule::unix_now() % 60_001) as u32;
+            SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, delay, None);
         }
     }
-    if !unsafe { &*controller_ptr }
-        .borrow()
-        .tray
-        .show_notification("RustPin 已启动", "RustPin 正在系统托盘运行。")
     {
-        warn!("failed to send RustPin startup notification");
+        let controller = unsafe { &*controller_ptr }.borrow();
+        if controller.config.notify_on_startup
+            && !controller
+                .tray
+                .show_notification("RustPin 已启动", "RustPin 正在系统托盘运行。")
+        {
+            warn!("failed to send RustPin startup notification");
+        }
     }
     // 启动完成后立即修剪初始工作集，压低常驻内存基线。
     rustpin_platform::trim_working_set();
@@ -835,41 +889,88 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_TIMER if wparam.0 == TIMER_IDLE_MAINTENANCE => {
             let has_overlay = controller.borrow().overlay.is_some();
             memory::periodic_idle_maintenance(has_overlay);
+            maybe_notify_cached_update(hwnd, controller);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_BG_UPDATE_CHECK => {
-            let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
-            let (enabled, source_key) = {
-                let c = controller.borrow();
-                (c.config.auto_check_update, c.config.update_source.clone())
+            let (enabled, due, source_key, etag, started_at, already_running) = {
+                let mut c = controller.borrow_mut();
+                let enabled = c.config.update_check_interval != "manual";
+                let now = update_schedule::unix_now();
+                let due = update_schedule::is_due(
+                    now,
+                    c.config.last_check_time,
+                    c.config.update_retry_at,
+                    &c.config.update_check_interval,
+                );
+                let already_running = c.update_in_flight || settings_ui::update_is_busy();
+                if enabled && due && !already_running {
+                    c.update_in_flight = true;
+                }
+                (
+                    enabled,
+                    due,
+                    c.config.update_source.clone(),
+                    c.config.update_etag.clone(),
+                    now,
+                    already_running,
+                )
             };
-            if !enabled {
+            if enabled {
+                let _ = SetTimer(
+                    hwnd,
+                    TIMER_BG_UPDATE_CHECK,
+                    BG_UPDATE_CHECK_INTERVAL_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(hwnd, TIMER_BG_UPDATE_CHECK);
+            }
+            if !enabled || !due || already_running {
                 return LRESULT(0);
             }
             let pref = updater::UpdateSourcePref::from_key(&source_key);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
-                let res = updater::check_latest_release(pref);
-                let payload = Box::into_raw(Box::new(res));
-                let _ = PostMessageW(
+                let res = updater::check_latest_release_cached(pref, &etag);
+                let payload = Box::into_raw(Box::new((source_key, started_at, res)));
+                if PostMessageW(
                     HWND(hwnd_raw as *mut _),
                     WM_BG_UPDATE_DONE,
                     WPARAM(0),
                     LPARAM(payload as isize),
-                );
+                )
+                .is_err()
+                {
+                    drop(Box::from_raw(payload));
+                }
             });
             LRESULT(0)
         }
         WM_BG_UPDATE_DONE => {
             if lparam.0 != 0 {
-                let res = *Box::from_raw(lparam.0 as *mut updater::UpdateCheckResult);
-                let (enabled, ignored) = {
-                    let c = controller.borrow();
+                let (source_key, started_at, check) =
+                    *Box::from_raw(lparam.0 as *mut (String, u64, updater::ReleaseCheck));
+                let (enabled, ignored, config) = {
+                    let mut c = controller.borrow_mut();
+                    c.update_in_flight = false;
+                    // 请求期间切换更新源或完成了较新的手动检查时，丢弃过期结果。
+                    if c.config.update_source != source_key || c.config.last_check_time > started_at
+                    {
+                        return LRESULT(0);
+                    }
+                    c.config.record_update_check(&check, true);
+                    if let Err(err) = c.config.save() {
+                        warn!("failed to persist update check schedule: {err}");
+                    }
                     (
                         c.config.auto_check_update,
-                        c.config.ignored_update_version.clone(),
+                        c.config.skipped_version.clone(),
+                        c.config.clone(),
                     )
                 };
+                settings_ui::sync_update_metadata(&config);
+                let res = check.result;
                 if !enabled {
                     return LRESULT(0);
                 }
@@ -877,24 +978,27 @@ unsafe extern "system" fn controller_wnd_proc(
                     ref latest, source, ..
                 } = res
                 {
-                    if *latest == ignored {
+                    if update_schedule::should_suppress_version(&ignored, latest) {
                         return LRESULT(0);
                     }
                     updater::sync_cached_from_check_result(&res);
                     controller.borrow().refresh_tray_tooltip();
                     settings_ui::refresh_update_badge();
                     info!(latest = %latest, source = source.label(), "background update available");
-                    toast::show_action_toast(
-                        format!("RustPin 有新版本 {latest}"),
-                        format!("来自 {} · 点击前往设置，右键托盘可关闭提醒", source.label()),
-                        hwnd,
-                        WM_OPEN_UPDATE_SETTINGS,
-                    );
+                    maybe_notify_cached_update(hwnd, controller);
                 } else {
                     updater::sync_cached_from_check_result(&res);
                     controller.borrow().refresh_tray_tooltip();
                     settings_ui::refresh_update_badge();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_TIMECHANGE | WM_POWERBROADCAST => {
+            if (msg == WM_TIMECHANGE || matches!(wparam.0, 7 | 18))
+                && controller.borrow().config.auto_check_update
+            {
+                let _ = SetTimer(hwnd, TIMER_BG_UPDATE_CHECK, 60_000, None);
             }
             LRESULT(0)
         }
@@ -1018,6 +1122,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     if let Some(info) = updater::cached_available_update() {
                         let mut c = controller.borrow_mut();
                         c.config.ignored_update_version = info.latest;
+                        c.config.skipped_version = c.config.ignored_update_version.clone();
                         if let Err(err) = c.config.save() {
                             warn!("failed to persist ignored update version: {err}");
                         }
@@ -1033,6 +1138,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 CMD_DISABLE_UPDATE_NOTIFY => {
                     let mut c = controller.borrow_mut();
                     c.config.auto_check_update = false;
+                    c.config.update_check_interval = "manual".into();
                     if let Err(err) = c.config.save() {
                         warn!("failed to persist auto_check_update=false: {err}");
                     }
