@@ -98,7 +98,7 @@ pub struct RenderOutput {
     pub full_redraw: bool,
 }
 
-const LAYER_COUNT: usize = 10;
+const LAYER_COUNT: usize = 11;
 const LAYER_CANVAS: usize = 0;
 const LAYER_REGION: usize = 1;
 const LAYER_SHAPE_HANDLES: usize = 2;
@@ -109,6 +109,7 @@ const LAYER_GUIDE: usize = 6;
 const LAYER_MAGNIFIER: usize = 7;
 const LAYER_COLOR_PICKER: usize = 8;
 const LAYER_SIZE_EDITOR: usize = 9;
+const LAYER_BRUSH_CURSOR: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LayerKey {
@@ -233,6 +234,10 @@ enum LayerKey {
         caret: usize,
         hovered: Option<SizeEditorHit>,
     },
+    BrushCursor {
+        cursor_local: PhysicalPoint,
+        radius_bits: u32,
+    },
 }
 
 /// 单块显示器的跨帧增量渲染状态：记录上一帧高光区域与各叠加层的外包矩形和内容指纹，
@@ -324,6 +329,10 @@ pub fn render_monitor(
 
     if let Some(editor) = &session.size_editor {
         draw_size_editor(&mut surface, editor, mb, &mut texts);
+    }
+
+    if let Some((cursor_local, radius)) = brush_cursor_spec(session, mb) {
+        draw_brush_cursor(&mut surface, cursor_local, radius, scale);
     }
 
     texts
@@ -715,6 +724,25 @@ pub fn render_monitor_incremental(
         }
     }
 
+    // 10: 橡皮擦笔刷范围光标层
+    if let Some((cursor_local, radius)) = brush_cursor_spec(session, mb) {
+        curr_keys[LAYER_BRUSH_CURSOR] = LayerKey::BrushCursor {
+            cursor_local,
+            radius_bits: radius.to_bits(),
+        };
+        let pad = (radius + 2.0 * scale).ceil() as i32;
+        push_clamped(
+            &mut curr_rects[LAYER_BRUSH_CURSOR],
+            PhysicalRect::new(
+                cursor_local.x - pad,
+                cursor_local.y - pad,
+                (pad * 2 + 1) as u32,
+                (pad * 2 + 1) as u32,
+            ),
+            mon_local,
+        );
+    }
+
     // 首帧未初始化时执行一次全屏渲染并保存状态。
     if !state.initialized {
         let texts = render_monitor(session, monitor, cache, dst_bgra);
@@ -877,6 +905,11 @@ pub fn render_monitor_incremental(
             draw_size_editor(&mut surface, editor, mb, &mut texts);
         }
     }
+    if redraw[LAYER_BRUSH_CURSOR] {
+        if let Some((cursor_local, radius)) = brush_cursor_spec(session, mb) {
+            draw_brush_cursor(&mut surface, cursor_local, radius, scale);
+        }
+    }
 
     state.prev_highlight = curr_highlight;
     state.prev_keys = curr_keys;
@@ -889,6 +922,58 @@ pub fn render_monitor_incremental(
         texts,
         dirty_rects,
         full_redraw,
+    }
+}
+
+/// 橡皮擦笔刷模式下的范围光标：返回（显示器本地光标坐标、擦除半径）。
+/// 光标不在当前显示器或被 UI 控件覆盖时隐藏（判定与 `WM_SETCURSOR` 共用 `brush_cursor_at`）。
+fn brush_cursor_spec(session: &CaptureSession, mb: PhysicalRect) -> Option<(PhysicalPoint, f32)> {
+    let pt = session.cursor;
+    if !mb.contains(pt) || !session.brush_cursor_at(pt) {
+        return None;
+    }
+    Some((
+        PhysicalPoint::new(pt.x - mb.x, pt.y - mb.y),
+        session.canvas.eraser_size as f32 * 0.5,
+    ))
+}
+
+/// 绘制橡皮擦范围光标：圆环 + 中心短十字准星（中心留空标出精确落点），
+/// 深色外描边叠加白色内描边，任意底色上均清晰可见。
+fn draw_brush_cursor(
+    surface: &mut Surface<'_>,
+    cursor_local: PhysicalPoint,
+    radius: f32,
+    scale: f32,
+) {
+    let cx = cursor_local.x as f32;
+    let cy = cursor_local.y as f32;
+    let line = (1.2 * scale).max(1.0);
+    surface.stroke_circle(
+        cx,
+        cy,
+        radius + line * 0.75,
+        line * 2.0,
+        Rgba::new(0, 0, 0, 110),
+    );
+    surface.stroke_circle(cx, cy, radius, line, Rgba::new(0xFF, 0xFF, 0xFF, 0xE6));
+
+    let arm = (radius * 0.6).clamp(2.5, 8.0 * scale);
+    let gap = (arm * 0.3).max(1.0);
+    for (thickness, color) in [
+        (line + 1.2, Rgba::new(0, 0, 0, 120)),
+        (line, Rgba::new(0xFF, 0xFF, 0xFF, 0xE6)),
+    ] {
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            surface.draw_line_aa(
+                cx + dx * gap,
+                cy + dy * gap,
+                cx + dx * arm,
+                cy + dy * arm,
+                thickness,
+                color,
+            );
+        }
     }
 }
 
@@ -1564,6 +1649,35 @@ mod tests {
             &mut ref_buf,
             &mut state,
         );
+
+        // 5.12 橡皮擦笔刷范围光标随鼠标移动与尺寸调节的增量渲染校验
+        let _ = session.trigger_toolbar(ToolbarAction::Tool(ToolKind::Eraser));
+        let sel = session.selection.expect("selection should exist");
+        let brush_pt =
+            PhysicalPoint::new(sel.x + sel.width as i32 / 2, sel.y + sel.height as i32 / 2);
+        session.on_mouse_move(brush_pt);
+        assert_step(
+            "eraser-brush-cursor",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        session.canvas.adjust_thickness(9);
+        session.on_mouse_move(PhysicalPoint::new(brush_pt.x + 34, brush_pt.y + 26));
+        assert_step(
+            "eraser-brush-cursor-resized",
+            &session,
+            &mut inc_buf,
+            &mut ref_buf,
+            &mut state,
+        );
+        // 自绘范围光标仅在「橡皮擦 + 笔刷 + 选区内」生效：框选模式与选区外均应隐藏。
+        assert!(session.brush_cursor_at(PhysicalPoint::new(brush_pt.x + 34, brush_pt.y + 26)));
+        session.canvas.eraser_mode = StrokeMode::Rect;
+        assert!(!session.brush_cursor_at(brush_pt));
+        session.canvas.eraser_mode = StrokeMode::Brush;
+        assert!(!session.brush_cursor_at(PhysicalPoint::new(brush_pt.x, sel.y - 40)));
 
         // 6. 像素标尺开关 + 取消选区
         session.toggle_ruler();

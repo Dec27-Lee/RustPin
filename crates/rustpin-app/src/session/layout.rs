@@ -308,6 +308,39 @@ impl CaptureSession {
             || self.qr_menu_layout().is_some_and(|m| m.rect.contains(pt))
     }
 
+    /// 指定位置是否由画布自绘橡皮擦范围光标（圆环 + 中心准星）指示。
+    /// 渲染层绘制与蒙层 `WM_SETCURSOR` 隐藏系统光标共用此判定，保证两处始终一致。
+    pub fn brush_cursor_at(&self, pt: PhysicalPoint) -> bool {
+        if self.canvas.active_tool != Some(ToolKind::Eraser)
+            || self.canvas.eraser_mode != StrokeMode::Brush
+            || !self.selection.is_some_and(|s| s.contains(pt))
+        {
+            return false;
+        }
+        if self
+            .toolbar_layout()
+            .is_some_and(|l| l.bar_rect.contains(pt))
+            || self
+                .style_bar_layout()
+                .is_some_and(|l| l.bar_rect.contains(pt))
+            || self.point_in_toolbar_menu(pt)
+            || self
+                .popup_layout()
+                .is_some_and(|p| popup_layout_rect(&p).contains(pt))
+            || self
+                .color_picker
+                .as_ref()
+                .is_some_and(|p| p.layout().panel_rect.contains(pt))
+            || self
+                .size_editor
+                .as_ref()
+                .is_some_and(|e| e.layout().panel_rect.contains(pt))
+        {
+            return false;
+        }
+        true
+    }
+
     /// 切换箭头/折线工具组中的子工具并立即激活（供下拉菜单及 Shift+2 / Shift+3 快捷键调用）。
     pub fn select_arrow_group_tool(&mut self, tool: ToolKind) {
         if !matches!(tool, ToolKind::Arrow | ToolKind::Polyline) {
@@ -1314,5 +1347,16 @@ impl CaptureSession {
         let local = crate::render::compute_region_pill_local_rect(sel, mb, scale, &label)?;
         let global = PhysicalRect::new(mb.x + local.x, mb.y + local.y, local.width, local.height);
         global.contains(pt).then_some(global)
+    }
+}
+
+/// 提取悬浮弹层整体的全局矩形（供光标命中判断使用）。
+fn popup_layout_rect(pop: &PopupLayout) -> PhysicalRect {
+    match pop {
+        PopupLayout::LineStyles { rect, .. }
+        | PopupLayout::ArrowStyles { rect, .. }
+        | PopupLayout::StepFormats { rect, .. }
+        | PopupLayout::MosaicEffects { rect, .. }
+        | PopupLayout::Slider { rect, .. } => *rect,
     }
 }

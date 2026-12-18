@@ -30,11 +30,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
     PostMessageW, RegisterClassW, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR,
+    WM_ERASEBKGND, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::canvas::ToolKind;
@@ -709,6 +709,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             let shared = ctx.shared.borrow();
             let offset = shared.pin_view_offset();
             let gp = PhysicalPoint::new(pt.x + offset.x, pt.y + offset.y);
+            // 橡皮擦笔刷模式：范围光标由画布自绘（圆环 + 中心准星），隐藏系统十字避免叠加干扰。
+            let brush_cursor_hidden = shared.session.brush_cursor_at(gp);
             let cursor_id = if let Some(picker) = &shared.session.color_picker {
                 if picker.eyedropper_active {
                     IDC_CROSS
@@ -778,7 +780,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             } else {
                 cursor_for_hit(shared.session.hit_test(gp))
             };
-            if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+            if brush_cursor_hidden {
+                // 传 NULL 收起系统光标，由画布自绘的范围指示替代。
+                SetCursor(HCURSOR(null_mut()));
+            } else if let Ok(cursor) = LoadCursorW(None, cursor_id) {
                 SetCursor(cursor);
             }
             LRESULT(1)
